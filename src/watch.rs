@@ -94,6 +94,22 @@ mod tests {
         assert!(wait_for_change(&watcher), "tracked-area edit must notify");
     }
 
+    #[test]
+    fn sha256_repo_ignores_gitignored_files() {
+        let repo = TestRepo::new_sha256();
+        repo.commit(".gitignore", "build/\n", "ignore build");
+        std::fs::create_dir(repo.path.join("build")).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let watcher = RepoWatcher::start(&repo.path).expect("watcher starts");
+        std::thread::sleep(Duration::from_millis(200));
+
+        std::fs::write(repo.path.join("build/out.o"), "x").unwrap();
+        assert!(!wait_for_change_for(&watcher, Duration::from_millis(800)), "ignored path must not notify");
+
+        std::fs::write(repo.path.join("new.txt"), "x").unwrap();
+        assert!(wait_for_change(&watcher), "tracked-area edit must notify");
+    }
+
     fn wait_for_change_for(watcher: &RepoWatcher, wait: Duration) -> bool {
         std::thread::sleep(wait);
         watcher.take_changed()

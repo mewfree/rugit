@@ -58,6 +58,9 @@ User-remappable keys in =config.toml= (e.g. a =[keys]= table of key → action n
 
 * Done
 
+** DONE SHA-256 git repository support
+Enable =git2='s =unstable-sha256= feature so libgit2 builds with =GIT_EXPERIMENTAL_SHA256= and supports repositories initialized with =--object-format=sha256= alongside SHA-1 repos, with tests covering status, diff, staging, history rewrites, stashes, branches, upstream/unpushed, packed repos, and the watcher.
+
 ** DONE Command palette (=:= or =Alt-x=)
 Fuzzy-searchable list of every action with its keybinding; typing narrows it (contiguous matches first), =Up=/=Down= or =C-n=/=C-p= select, =Enter= runs it. Run from the log, an item-based command first returns to the status buffer.
 

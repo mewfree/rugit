@@ -615,15 +615,23 @@ pub(crate) mod tests {
 
     impl TestRepo {
         pub(crate) fn new() -> Self {
+            Self::init(&["init", "-q"])
+        }
+
+        pub(crate) fn new_sha256() -> Self {
+            Self::init(&["init", "--object-format=sha256", "-q"])
+        }
+
+        fn init(init_args: &[&str]) -> Self {
             let n = N.fetch_add(1, Ordering::Relaxed);
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!("rugit-reword-test-{nanos}-{n}"));
+            let path = std::env::temp_dir().join(format!("rugit-test-{nanos}-{n}"));
             fs::create_dir_all(&path).unwrap();
             let repo = Self { path };
-            repo.git(&["init", "-q"]);
+            repo.git(init_args);
             repo.git(&["config", "user.email", "t@t"]);
             repo.git(&["config", "user.name", "t"]);
             repo.git(&["config", "commit.gpgsign", "false"]);
@@ -892,5 +900,134 @@ pub(crate) mod tests {
         backend.apply_patch(&patch, true).unwrap();
         assert_eq!(repo.stdout(&["show", ":f"]), "a\nb\n");
         assert_eq!(fs::read_to_string(repo.path.join("f")).unwrap(), "a\nB\nc\n");
+    }
+
+    #[test]
+    fn sha256_repo_status_diff_stage_unstage_log_and_gc() {
+        use std::collections::HashSet;
+
+        let repo = TestRepo::new_sha256();
+        let backend = repo.backend();
+
+        // Unborn HEAD: status, stage/unstage, log, stash_list all work.
+        assert!(backend.log(10).unwrap().is_empty());
+        assert!(backend.stash_list().unwrap().is_empty());
+        fs::write(repo.path.join("f"), "a\nb\n").unwrap();
+        let status = backend.status().unwrap();
+        assert_eq!(status.untracked.len(), 1);
+        assert_eq!(status.untracked[0].path, "f");
+
+        backend.stage_file("f").unwrap();
+        assert_eq!(backend.status().unwrap().staged.len(), 1);
+        backend.unstage_file("f").unwrap();
+        assert!(backend.status().unwrap().staged.is_empty());
+
+        backend.stage_all().unwrap();
+        assert_eq!(backend.status().unwrap().staged.len(), 1);
+        backend.unstage_all().unwrap();
+        assert!(backend.status().unwrap().staged.is_empty());
+
+        backend.stage_file("f").unwrap();
+        backend.commit("first").unwrap();
+        assert_eq!(repo.head().len(), 64, "expected SHA-256 object ID");
+
+        let status = backend.status().unwrap();
+        assert_eq!(
+            status.head_short_hash.as_deref(),
+            Some(&repo.head()[..7]),
+        );
+        assert_eq!(status.head_summary.as_deref(), Some("first"));
+
+        // Line-level staging/unstaging + diff_file on SHA-256.
+        fs::write(repo.path.join("f"), "a\nB\nc\n").unwrap();
+        let diff = backend.diff_file("f", false).unwrap();
+        let only_c: HashSet<usize> = [3].into();
+        let patch = crate::diff::lines_patch(&diff, 0, &only_c, false).unwrap();
+        backend.apply_patch(&patch, false).unwrap();
+        assert_eq!(repo.stdout(&["show", ":f"]), "a\nb\nc\n");
+
+        let staged = backend.diff_file("f", true).unwrap();
+        let added: HashSet<usize> = [2].into();
+        let patch = crate::diff::lines_patch(&staged, 0, &added, true).unwrap();
+        backend.apply_patch(&patch, true).unwrap();
+        assert_eq!(repo.stdout(&["show", ":f"]), "a\nb\n");
+
+        // Stage, commit, amend, log, show_commit.
+        backend.stage_file("f").unwrap();
+        backend.commit("second").unwrap();
+        backend.amend("second amended").unwrap();
+        assert_eq!(backend.head_commit_message().unwrap().trim(), "second amended");
+
+        // Pack objects and refs via `git gc` and verify libgit2 reads packed SHA-256.
+        repo.git(&["gc", "-q"]);
+        let log = backend.log(10).unwrap();
+        assert_eq!(log.len(), 2);
+        let head_entry = log.iter().find(|c| c.summary == "second amended").unwrap();
+        let first_entry = log.iter().find(|c| c.summary == "first").unwrap();
+        assert_eq!(head_entry.short_hash, &repo.head()[..7]);
+        assert_eq!(backend.commit_message(&first_entry.short_hash).unwrap().trim(), "first");
+        assert!(backend.show_commit(&head_entry.short_hash).unwrap().contains("second amended"));
+
+        // Reopen works (used by async push/pull worker thread).
+        let reopened = backend.reopen().unwrap();
+        assert_eq!(reopened.log(10).unwrap().len(), 2);
+
+        // Repository integrity passes git fsck after libgit2 writes.
+        repo.git(&["fsck", "--full"]);
+    }
+
+    #[test]
+    fn sha256_repo_branches_stashes_history_and_upstream() {
+        let repo = TestRepo::new_sha256();
+        repo.commit("a", "a\n", "first");
+        repo.commit("b", "b\n", "second");
+        repo.commit("c", "c\n", "third");
+        let backend = repo.backend();
+
+        // History rewrites using 7-char SHA-256 short hashes.
+        let log = backend.log(10).unwrap();
+        let second = log.iter().find(|c| c.summary == "second").unwrap();
+        backend.reword_commit(&second.short_hash, "second reworded").unwrap();
+        assert_eq!(repo.log_subjects(), vec!["third", "second reworded", "first"]);
+
+        let log = backend.log(10).unwrap();
+        let reworded = log.iter().find(|c| c.summary == "second reworded").unwrap();
+        backend.drop_commit(&reworded.short_hash).unwrap();
+        assert_eq!(repo.log_subjects(), vec!["third", "first"]);
+
+        // Stash push / list (via libgit2 reflog) / pop.
+        fs::write(repo.path.join("a"), "wip\n").unwrap();
+        backend.stash().unwrap();
+        let stashes = backend.stash_list().unwrap();
+        assert_eq!(stashes.len(), 1);
+        backend.stash_pop(0).unwrap();
+        assert!(backend.stash_list().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(repo.path.join("a")).unwrap(), "wip\n");
+        backend.discard_file("a").unwrap();
+
+        // Branches.
+        let initial_branch = backend.status().unwrap().head.unwrap();
+        backend.create_branch("feat").unwrap();
+        backend.rename_branch("feat", "feature").unwrap();
+        let branches = backend.list_branches().unwrap();
+        assert!(branches.iter().any(|b| b.name == "feature" && b.is_current));
+        backend.checkout_branch(&initial_branch).unwrap();
+        backend.delete_branch("feature").unwrap();
+
+        // Upstream + unpushed commits via a bare SHA-256 remote.
+        let remote = TestRepo::init(&["init", "--bare", "--object-format=sha256", "-q"]);
+        repo.git(&["remote", "add", "origin", remote.path.to_str().unwrap()]);
+        backend.push().unwrap();
+        repo.commit("d", "d\n", "unpushed one");
+        repo.commit("e", "e\n", "unpushed two");
+
+        let status = backend.status().unwrap();
+        assert_eq!(status.upstream.as_deref(), Some(format!("origin/{initial_branch}").as_str()));
+        assert_eq!(status.unpushed_total, 2);
+        assert_eq!(status.unpushed.len(), 2);
+        assert!(status.unpushed.iter().any(|c| c.summary == "unpushed one"));
+        assert!(status.unpushed.iter().any(|c| c.summary == "unpushed two"));
+
+        repo.git(&["fsck", "--full"]);
     }
 }
