@@ -7,7 +7,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::{EditorMode, EditorState};
+use crate::editor::{EditorMode, EditorState};
 
 pub fn render_editor(f: &mut Frame, area: Rect, state: &EditorState) {
     // Layout: outer block | status line
