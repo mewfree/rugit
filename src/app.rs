@@ -278,14 +278,6 @@ type Fingerprint = (FileKind, Option<(SystemTime, u64)>);
 /// How long a file touched outside rugit stays highlighted.
 const HIGHLIGHT_FOR: Duration = Duration::from_millis(1500);
 
-fn status_entries(status: &RepoStatus, section: Section) -> &[FileEntry] {
-    match section {
-        Section::Staged => &status.staged,
-        Section::Unstaged => &status.unstaged,
-        Section::Untracked => &status.untracked,
-    }
-}
-
 fn file_key(section: Section, path: &str) -> FileKey {
     (section, path.to_string())
 }
@@ -463,14 +455,11 @@ pub struct App {
 
 impl App {
     pub fn new(backend: Box<dyn Backend>, config: Config) -> Result<Self> {
-        let status = backend.status()?;
-        let recent_commits = backend.log(config.recent_limit).unwrap_or_default();
-        let stashes = backend.stash_list().unwrap_or_default();
         let mut app = Self {
             backend,
             config,
             buffer: ActiveBuffer::Status,
-            status,
+            status: RepoStatus::default(),
             log: Vec::new(),
             cursor: 0,
             expanded: HashSet::new(),
@@ -486,21 +475,20 @@ impl App {
             palette: None,
             remote_job: None,
             should_quit: false,
-            recent_commits,
+            recent_commits: Vec::new(),
             items: Vec::new(),
             editor: None,
             visual_anchor: None,
             commit_picker: None,
             stash_list: None,
-            stashes,
+            stashes: Vec::new(),
             branch_picker: None,
             branch_name_input: None,
             log_search: None,
             log_filter: None,
             log_filtered: Vec::new(),
         };
-        app.fingerprints = app.fingerprint_entries();
-        app.rebuild_items();
+        app.refresh()?;
         Ok(app)
     }
 
@@ -516,7 +504,11 @@ impl App {
     }
 
     fn section_entries(&self, section: Section) -> &[FileEntry] {
-        status_entries(&self.status, section)
+        match section {
+            Section::Staged => &self.status.staged,
+            Section::Unstaged => &self.status.unstaged,
+            Section::Untracked => &self.status.untracked,
+        }
     }
 
     /// Rebuild the flat items list from current status + expanded set.
@@ -580,20 +572,35 @@ impl App {
         }
     }
 
+    /// Re-read the repo, including the diffs of expanded files.
     pub fn refresh(&mut self) -> Result<()> {
-        let status = self.backend.status()?;
-        self.refresh_with(status);
-        Ok(())
+        self.reload().map(drop)
     }
 
-    /// `refresh`, given a status the caller already read.
-    fn refresh_with(&mut self, status: RepoStatus) {
-        self.status = status;
+    /// `refresh`, returning the diffs and fingerprints it replaced.
+    fn reload(&mut self) -> Result<(HashMap<FileKey, Rc<str>>, HashMap<FileKey, Fingerprint>)> {
+        self.status = self.backend.status()?;
         self.recent_commits = self.backend.log(self.config.recent_limit).unwrap_or_default();
         self.stashes = self.backend.stash_list().unwrap_or_default();
-        self.fingerprints = self.fingerprint_entries();
+
+        let fingerprints = self.fingerprint_entries();
+        let old_fingerprints = std::mem::replace(&mut self.fingerprints, fingerprints);
+
+        // Cached diffs may be stale, and files may have left their section.
+        let old_diffs = std::mem::take(&mut self.diff_cache);
+        for key in std::mem::take(&mut self.expanded) {
+            if !self.fingerprints.contains_key(&key) {
+                continue;
+            }
+            if let Ok(diff) = self.backend.diff_file(&key.1, key.0 == Section::Staged) {
+                self.diff_cache.insert(key.clone(), diff.into());
+                self.expanded.insert(key);
+            }
+        }
+
         self.rebuild_items();
         self.clamp_cursor();
+        Ok((old_diffs, old_fingerprints))
     }
 
     fn fingerprint_entries(&self) -> HashMap<FileKey, Fingerprint> {
@@ -651,36 +658,18 @@ impl App {
     /// current and the cursor on the same item where it still exists.
     pub fn auto_refresh(&mut self) -> Result<()> {
         let anchor = self.items.get(self.cursor).cloned();
-        let status = self.backend.status()?;
+        let (old_diffs, old_fingerprints) = self.reload()?;
 
-        // Cached diffs may be stale, and files may have left their section.
-        let old_diffs = std::mem::take(&mut self.diff_cache);
         let until = Instant::now() + HIGHLIGHT_FOR;
-        self.expanded.retain(|(section, path)| {
-            status_entries(&status, *section).iter().any(|e| &e.path == path)
-        });
-        let keys: Vec<FileKey> = self.expanded.iter().cloned().collect();
-        for key in keys {
-            match self.backend.diff_file(&key.1, key.0 == Section::Staged) {
-                Ok(diff) => {
-                    if let Some(old) = old_diffs.get(&key) {
-                        let lines = changed_diff_lines(old, &diff);
-                        if !lines.is_empty() {
-                            self.line_highlights.insert(key.clone(), (until, lines));
-                        }
-                    }
-                    self.diff_cache.insert(key, diff.into());
-                }
-                Err(_) => {
-                    self.expanded.remove(&key);
-                }
+        for (key, diff) in &self.diff_cache {
+            let Some(old) = old_diffs.get(key) else { continue };
+            let lines = changed_diff_lines(old, diff);
+            if !lines.is_empty() {
+                self.line_highlights.insert(key.clone(), (until, lines));
             }
         }
-
-        let before = std::mem::take(&mut self.fingerprints);
-        self.refresh_with(status);
         for (key, fingerprint) in &self.fingerprints {
-            if before.get(key) != Some(fingerprint) {
+            if old_fingerprints.get(key) != Some(fingerprint) {
                 self.highlights.insert(key.clone(), until);
             }
         }
@@ -799,6 +788,7 @@ impl App {
 
         // Only the index/worktree moved; no need to re-walk the commit list.
         self.status = self.backend.status()?;
+        self.fingerprints = self.fingerprint_entries();
 
         for path in paths {
             for section in [Section::Staged, Section::Unstaged] {
@@ -940,7 +930,6 @@ impl App {
             StatusItem::Header { section: section @ (Section::Unstaged | Section::Untracked), .. } => {
                 let paths: Vec<String> = self.section_entries(section).iter().map(|e| e.path.clone()).collect();
                 self.backend.stage_files(&paths)?;
-                self.diff_cache.clear();
                 self.refresh()?;
                 self.status_msg = Some(match section {
                     Section::Untracked => "Staged all untracked files",
@@ -960,12 +949,7 @@ impl App {
                 self.refresh_file_diffs(&[&entry.path], Section::Unstaged)?;
                 self.status_msg = Some(format!("Unstaged: {}", entry.path));
             }
-            StatusItem::Header { section: Section::Staged, .. } => {
-                self.backend.unstage_all()?;
-                self.diff_cache.clear();
-                self.refresh()?;
-                self.status_msg = Some("Unstaged all changes".to_string());
-            }
+            StatusItem::Header { section: Section::Staged, .. } => self.unstage_all()?,
             item => self.apply_at_cursor(PatchOp::Unstage, item)?,
         }
         Ok(())
@@ -985,7 +969,6 @@ impl App {
                 } else {
                     self.backend.discard_file(&entry.path)?;
                 }
-                self.diff_cache.remove(&file_key(section, &entry.path));
                 self.refresh()?;
                 self.status_msg = Some(format!("Discarded: {}", entry.path));
             }
@@ -1003,7 +986,6 @@ impl App {
                 } else {
                     self.backend.discard_all_unstaged()?;
                 }
-                self.diff_cache.clear();
                 self.refresh()?;
                 self.status_msg = Some(format!(
                     "Discarded all {} changes",
@@ -1398,6 +1380,22 @@ mod tests {
         app.toggle_expand_at_cursor();
         stage_hunk_containing(&mut app, "+B");
         assert_eq!(repo.stdout(&["show", ":f"]), "a\r\nB\r\nc\r\n");
+    }
+
+    #[test]
+    fn staging_inside_rugit_is_not_flagged_as_an_outside_change() {
+        let (_repo, mut app) = app_with_expanded_diff();
+        app.stage_at_cursor().unwrap();
+        app.auto_refresh().unwrap();
+        assert!(!app.is_highlighted(Section::Staged, "f"));
+    }
+
+    #[test]
+    fn manual_refresh_updates_expanded_diffs() {
+        let (repo, mut app) = app_with_expanded_diff();
+        fs::write(repo.path.join("f"), "A\nb\nD\n").unwrap();
+        app.refresh().unwrap();
+        diff_line(&app, "+D");
     }
 
     #[test]
