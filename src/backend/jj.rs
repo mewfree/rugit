@@ -10,7 +10,7 @@ pub struct JjBackend {
 impl JjBackend {
     pub fn new(path: &Path) -> Result<Self> {
         match super::find_jj_root(path) {
-            Some(root) => Ok(Self { root: root.to_path_buf() }),
+            Some(root) => Ok(Self { root }),
             None => bail!("No .jj directory found from {}", path.display()),
         }
     }
@@ -28,6 +28,7 @@ impl JjBackend {
     }
 }
 
+// Everything else is unimplemented; see the jj task in project.org.
 impl Backend for JjBackend {
     fn reopen(&self) -> Result<Box<dyn Backend + Send>> {
         Ok(Box::new(Self::new(&self.root)?))
@@ -64,59 +65,9 @@ impl Backend for JjBackend {
         self.run_jj(&["diff", "--no-pager", path])
     }
 
-    fn stage_file(&self, _path: &str) -> Result<()> {
-        // TODO: jj doesn't have a staging area; implement when needed
-        bail!("jj write ops not yet implemented")
-    }
-
-    fn unstage_file(&self, _path: &str) -> Result<()> {
-        // TODO: implement
-        bail!("jj write ops not yet implemented")
-    }
-
-    fn discard_file(&self, _path: &str) -> Result<()> {
-        // TODO: implement
-        bail!("jj write ops not yet implemented")
-    }
-
-    fn stage_all(&self) -> Result<()> {
-        // TODO: implement
-        bail!("jj write ops not yet implemented")
-    }
-
-    fn unstage_all(&self) -> Result<()> {
-        // TODO: implement
-        bail!("jj write ops not yet implemented")
-    }
-
-    fn commit(&self, _message: &str) -> Result<()> {
-        // TODO: implement jj commit
-        bail!("jj write ops not yet implemented")
-    }
-
-    fn amend(&self, _message: &str) -> Result<()> {
-        bail!("amend not supported for jj backend")
-    }
-
-    fn head_commit_message(&self) -> Result<String> {
-        bail!("head_commit_message not supported for jj backend")
-    }
-
-    fn commit_message(&self, _hash: &str) -> Result<String> {
-        bail!("commit_message not supported for jj backend")
-    }
-
-    fn reword_commit(&self, _hash: &str, _message: &str) -> Result<()> {
-        bail!("reword not supported for jj backend")
-    }
-
     fn push(&self) -> Result<()> {
         self.run_jj(&["git", "push"])?;
         Ok(())
-    }
-
-    fn push_force_lease(&self) -> Result<()> {
-        bail!("force-with-lease not supported for jj backend")
     }
 
     fn pull(&self) -> Result<()> {
@@ -124,81 +75,9 @@ impl Backend for JjBackend {
         Ok(())
     }
 
-    fn apply_patch(&self, _patch: &str, _reverse: bool) -> Result<()> {
-        bail!("jj hunk staging not yet implemented")
-    }
-
-    fn discard_patch(&self, _patch: &str) -> Result<()> {
-        bail!("jj hunk discard not yet implemented")
-    }
-
-    fn discard_staged_patch(&self, _patch: &str) -> Result<()> {
-        bail!("jj hunk discard not yet implemented")
-    }
-
-    fn discard_all_unstaged(&self) -> Result<()> {
-        bail!("jj write ops not yet implemented")
-    }
-
-    fn discard_staged_file(&self, _path: &str) -> Result<()> {
-        bail!("jj write ops not yet implemented")
-    }
-
-    fn discard_all_staged(&self) -> Result<()> {
-        bail!("jj write ops not yet implemented")
-    }
-
-    fn fixup_commit(&self, _hash: &str) -> Result<()> {
-        bail!("fixup not supported for jj backend")
-    }
-
-    fn squash_commit(&self, _hash: &str) -> Result<()> {
-        bail!("squash not supported for jj backend")
-    }
-
     fn drop_commit(&self, hash: &str) -> Result<()> {
         self.run_jj(&["abandon", hash])?;
         Ok(())
-    }
-
-    fn stash(&self) -> Result<()> {
-        bail!("stash not supported for jj backend")
-    }
-
-    fn stash_pop(&self, _index: usize) -> Result<()> {
-        bail!("stash not supported for jj backend")
-    }
-
-    fn stash_apply(&self, _index: usize) -> Result<()> {
-        bail!("stash not supported for jj backend")
-    }
-
-    fn stash_drop(&self, _index: usize) -> Result<()> {
-        bail!("stash not supported for jj backend")
-    }
-
-    fn stash_list(&self) -> Result<Vec<super::StashInfo>> {
-        bail!("stash not supported for jj backend")
-    }
-
-    fn list_branches(&self) -> Result<Vec<super::BranchInfo>> {
-        bail!("branch management not yet supported for jj backend")
-    }
-
-    fn checkout_branch(&self, _name: &str) -> Result<()> {
-        bail!("branch management not yet supported for jj backend")
-    }
-
-    fn create_branch(&self, _name: &str) -> Result<()> {
-        bail!("branch management not yet supported for jj backend")
-    }
-
-    fn delete_branch(&self, _name: &str) -> Result<()> {
-        bail!("branch management not yet supported for jj backend")
-    }
-
-    fn rename_branch(&self, _old: &str, _new: &str) -> Result<()> {
-        bail!("branch management not yet supported for jj backend")
     }
 
     fn show_commit(&self, hash: &str) -> Result<String> {
@@ -206,8 +85,8 @@ impl Backend for JjBackend {
     }
 
     fn log(&self, limit: usize) -> Result<Vec<CommitInfo>> {
-        let template = r#"separate("\x1f", change_id.short(), description.first_line(), author.name(), author.timestamp()) ++ "\n""#;
-        let limit_str = limit.to_string();
+        // Not `separate`, which skips empty fields such as a missing description.
+        let template = r#"change_id.short() ++ "\x1f" ++ description.first_line() ++ "\x1f" ++ author.name() ++ "\n""#;
         let output = self.run_jj(&[
             "log",
             "--no-graph",
@@ -215,21 +94,29 @@ impl Backend for JjBackend {
             "--template",
             template,
             "-n",
-            &limit_str,
+            &limit.to_string(),
         ])?;
+        Ok(output.lines().filter_map(parse_log_line).collect())
+    }
+}
 
-        Ok(output
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.splitn(4, '\x1f');
-                let (hash, summary, author, _timestamp) =
-                    (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-                Some(CommitInfo {
-                    short_hash: hash.to_string(),
-                    summary: summary.to_string(),
-                    author: author.to_string(),
-                })
-            })
-            .collect())
+fn parse_log_line(line: &str) -> Option<CommitInfo> {
+    let mut fields = line.splitn(3, '\x1f').map(String::from);
+    Some(CommitInfo {
+        short_hash: fields.next()?,
+        summary: fields.next()?,
+        author: fields.next()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_log_line;
+
+    #[test]
+    fn keeps_commits_without_a_description() {
+        let commit = parse_log_line("qpvuntsm\x1f\x1fDana").unwrap();
+        assert_eq!((commit.summary.as_str(), commit.author.as_str()), ("", "Dana"));
+        assert!(parse_log_line("not a commit").is_none());
     }
 }
