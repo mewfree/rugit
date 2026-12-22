@@ -213,55 +213,17 @@ mod tests {
         status: RepoStatus,
     }
 
-    /// Rendering touches none of the write paths.
-    macro_rules! unsupported {
-        ($($name:ident($($arg:ty),*) -> $ret:ty;)*) => {
-            $(fn $name(&self, $(_: $arg),*) -> $ret { bail!("unsupported in tests") })*
-        };
-    }
-
     impl Backend for MockBackend {
         fn repo_root(&self) -> &Path { Path::new("/tmp") }
         fn kind_name(&self) -> &'static str { "git" }
         fn status(&self) -> Result<RepoStatus> { Ok(self.status.clone()) }
         fn log(&self, _limit: usize) -> Result<Vec<CommitInfo>> { Ok(vec![]) }
         fn stash_list(&self) -> Result<Vec<StashInfo>> { Ok(vec![]) }
-        unsupported! {
-            reopen() -> Result<Box<dyn Backend + Send>>;
-            diff_file(&str, bool) -> Result<String>;
-            stage_file(&str) -> Result<()>;
-            unstage_file(&str) -> Result<()>;
-            discard_file(&str) -> Result<()>;
-            stage_all() -> Result<()>;
-            unstage_all() -> Result<()>;
-            commit(&str) -> Result<()>;
-            amend(&str) -> Result<()>;
-            head_commit_message() -> Result<String>;
-            commit_message(&str) -> Result<String>;
-            reword_commit(&str, &str) -> Result<()>;
-            push() -> Result<()>;
-            push_force_lease() -> Result<()>;
-            pull() -> Result<()>;
-            show_commit(&str) -> Result<String>;
-            apply_patch(&str, bool) -> Result<()>;
-            discard_patch(&str) -> Result<()>;
-            discard_staged_patch(&str) -> Result<()>;
-            discard_all_unstaged() -> Result<()>;
-            discard_staged_file(&str) -> Result<()>;
-            discard_all_staged() -> Result<()>;
-            fixup_commit(&str) -> Result<()>;
-            squash_commit(&str) -> Result<()>;
-            drop_commit(&str) -> Result<()>;
-            stash() -> Result<()>;
-            stash_pop(usize) -> Result<()>;
-            stash_apply(usize) -> Result<()>;
-            stash_drop(usize) -> Result<()>;
-            list_branches() -> Result<Vec<crate::backend::BranchInfo>>;
-            checkout_branch(&str) -> Result<()>;
-            create_branch(&str) -> Result<()>;
-            delete_branch(&str) -> Result<()>;
-            rename_branch(&str, &str) -> Result<()>;
-        }
+        fn reopen(&self) -> Result<Box<dyn Backend + Send>> { bail!("unused") }
+        fn diff_file(&self, _path: &str, _staged: bool) -> Result<String> { bail!("unused") }
+        fn show_commit(&self, _hash: &str) -> Result<String> { bail!("unused") }
+        fn push(&self) -> Result<()> { bail!("unused") }
+        fn pull(&self) -> Result<()> { bail!("unused") }
     }
 
     /// An app with one expanded file whose diff has `diff_lines` lines.
