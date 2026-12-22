@@ -12,7 +12,8 @@ struct Hunks<'a> {
 impl<'a> Hunks<'a> {
     /// `None` when the diff has no hunks.
     fn parse(diff: &'a str) -> Option<Self> {
-        let lines: Vec<&str> = diff.lines().collect();
+        // Not `lines()`: that drops the `\r` of CRLF files, and git then rejects the patch.
+        let lines: Vec<&str> = diff.split_terminator('\n').collect();
         let starts: Vec<usize> = lines
             .iter()
             .enumerate()
@@ -76,13 +77,38 @@ pub fn is_change(line: &str) -> bool {
     line.starts_with(['+', '-'])
 }
 
-/// One hunk of `diff` as a complete patch (file header + hunk).
-pub fn hunk_patch(diff: &str, hunk_index: usize) -> Option<String> {
+/// Where a hunk cut out of its diff really starts in the file it is applied to.
+///
+/// The `+` start assumes the hunks above are applied too, but here they aren't,
+/// and git looks at that line first: with repetitive content it would match
+/// there and patch the wrong place. The side being patched has the right line.
+fn standalone_start((old_start, new_start): (u32, u32), reverse: bool) -> u32 {
+    let (base, other) = if reverse { (new_start, old_start) } else { (old_start, new_start) };
+    if base == 0 { other } else { base }
+}
+
+/// One hunk of `diff` as a complete patch (file header + hunk), to be applied
+/// on its own, in reverse if `reverse` is set.
+pub fn hunk_patch(diff: &str, hunk_index: usize, reverse: bool) -> Option<String> {
     let hunks = Hunks::parse(diff)?;
+    let (header, body) = hunks.hunk(hunk_index)?.split_first()?;
+    let starts = parse_hunk_starts(header)?;
+
     let mut patch = String::new();
     push_lines(&mut patch, hunks.file_header());
-    push_lines(&mut patch, hunks.hunk(hunk_index)?);
+    if starts.0 == 0 || starts.1 == 0 {
+        // A new or deleted file: its only hunk, and git insists on the 0.
+        push_lines(&mut patch, &[header]);
+    } else {
+        push_hunk_header(&mut patch, standalone_start(starts, reverse), body);
+    }
+    push_lines(&mut patch, body);
     Some(patch)
+}
+
+fn push_hunk_header<S: AsRef<str>>(out: &mut String, start: u32, body: &[S]) {
+    let count = |side: char| body.iter().filter(|l| l.as_ref().starts_with([' ', side])).count();
+    let _ = writeln!(out, "@@ -{start},{} +{start},{} @@", count('-'), count('+'));
 }
 
 /// A patch applying only the selected `+`/`-` lines of one hunk.
@@ -103,15 +129,7 @@ pub fn lines_patch(
 ) -> Option<String> {
     let hunks = Hunks::parse(diff)?;
     let (header, body) = hunks.hunk(hunk_index)?.split_first()?;
-    let (mut old_start, mut new_start) = parse_hunk_starts(header)?;
-    // Partially applying a new/deleted file's diff leaves a file behind, so it
-    // must be a plain modification: git rejects "new file" with context lines.
-    if old_start == 0 {
-        old_start = new_start;
-    }
-    if new_start == 0 {
-        new_start = old_start;
-    }
+    let start = standalone_start(parse_hunk_starts(header)?, reverse);
     let (as_context, dropped) = if reverse { ('+', '-') } else { ('-', '+') };
 
     let mut new_body: Vec<String> = Vec::with_capacity(body.len());
@@ -130,15 +148,11 @@ pub fn lines_patch(
         return None;
     }
 
-    let count = |side: char| {
-        new_body
-            .iter()
-            .filter(|l| l.starts_with([' ', side]))
-            .count()
-    };
     let mut patch = String::new();
+    // Partially applying a new/deleted file's diff leaves a file behind, so it
+    // must be a plain modification: git rejects "new file" with context lines.
     push_lines(&mut patch, &modification_header(hunks.file_header()));
-    let _ = writeln!(patch, "@@ -{old_start},{} +{new_start},{} @@", count('-'), count('+'));
+    push_hunk_header(&mut patch, start, &new_body);
     push_lines(&mut patch, &new_body);
     Some(patch)
 }
@@ -170,11 +184,11 @@ diff --git a/f b/f
     #[test]
     fn hunk_patch_keeps_header_and_selected_hunk() {
         assert_eq!(
-            hunk_patch(DIFF, 1).unwrap(),
+            hunk_patch(DIFF, 1, false).unwrap(),
             "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -10,2 +10,3 @@\n ctx\n-gone\n+added1\n+added2\n"
         );
-        assert!(hunk_patch(DIFF, 2).is_none());
-        assert!(hunk_patch("no hunks\n", 0).is_none());
+        assert!(hunk_patch(DIFF, 2, false).is_none());
+        assert!(hunk_patch("no hunks\n", 0, false).is_none());
     }
 
     #[test]
