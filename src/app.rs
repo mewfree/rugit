@@ -5,12 +5,12 @@ use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
-use tui_textarea::TextArea;
 
 use crate::backend::{Backend, BranchInfo, CommitInfo, FileEntry, FileKind, RepoStatus, StashInfo};
 use crate::config::Config;
 use crate::keybindings::{Command, COMMANDS};
 use crate::diff;
+use crate::editor::EditorState;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActiveBuffer {
@@ -26,15 +26,6 @@ pub enum FixupMode {
     Squash,
     Reword,
     Drop,
-}
-
-/// What saving the commit editor should do.
-#[derive(Debug, Clone, PartialEq)]
-pub enum EditorIntent {
-    Commit,
-    Amend,
-    /// Rewrite this commit's message and replay the commits after it.
-    Reword { hash: String },
 }
 
 pub struct CommitPickerState {
@@ -176,77 +167,6 @@ pub struct CommitPreview {
 impl CommitPreview {
     pub fn new(title: String, content: String) -> Self {
         Self { title, content, scroll: Scroll::new() }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum EditorMode {
-    Normal,
-    Insert,
-    /// Vim charwise visual mode (`v`): motions extend a selection.
-    Visual,
-    /// Vim linewise visual mode (`V`): selects whole lines from the anchor row.
-    VisualLine,
-}
-
-pub struct EditorState {
-    pub textarea: TextArea<'static>,
-    pub mode: EditorMode,
-    pub title: String,
-    pub comments: Vec<String>,
-    pub pending_colon: bool,
-    pub pending_ctrl_c: bool,
-    pub pending_d: bool,
-    pub pending_y: bool,
-    pub pending_g: bool,
-    /// Row where linewise visual mode (`V`) started.
-    pub visual_line_anchor: usize,
-    /// Whether the yank buffer holds whole lines (`dd`, `V y`), so `p`/`P`
-    /// paste below/above the current line instead of at the cursor.
-    pub yank_linewise: bool,
-    pub intent: EditorIntent,
-}
-
-impl EditorState {
-    pub fn new(title: String, initial_message: String, comments: Vec<String>, intent: EditorIntent) -> Self {
-        let lines: Vec<String> = if initial_message.is_empty() {
-            vec![String::new()]
-        } else {
-            initial_message.lines().map(String::from).collect()
-        };
-        let mut textarea = TextArea::new(lines);
-        // Remove default block borders and cursor-line underline
-        textarea.set_block(ratatui::widgets::Block::default());
-        textarea.set_cursor_line_style(ratatui::style::Style::default());
-        // We drive the real terminal cursor ourselves (see ui/editor.rs) so its
-        // shape can switch between a block (Normal) and a bar (Insert), like
-        // (neo)vim. Disable tui-textarea's own fake highlighted-cell cursor so
-        // the two don't overlap.
-        textarea.set_cursor_style(ratatui::style::Style::default());
-        textarea.set_selection_style(
-            ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::REVERSED),
-        );
-        // Position cursor at end of first line (matching original behavior)
-        textarea.move_cursor(tui_textarea::CursorMove::End);
-        Self {
-            textarea,
-            mode: EditorMode::Insert,
-            title,
-            comments,
-            pending_colon: false,
-            pending_ctrl_c: false,
-            pending_d: false,
-            pending_y: false,
-            pending_g: false,
-            visual_line_anchor: 0,
-            yank_linewise: false,
-            intent,
-        }
-    }
-
-    /// Returns the commit message (lines joined, trimmed).
-    pub fn message(&self) -> String {
-        self.textarea.lines().join("\n").trim().to_string()
     }
 }
 
