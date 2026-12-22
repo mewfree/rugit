@@ -18,7 +18,10 @@ rugit is a Magit-inspired TUI git client written in Rust.
 |------|---------|
 | `src/main.rs` | Event loop, action handlers, TUI lifecycle |
 | `src/app.rs` | App state, item list rebuilding |
-| `src/keybindings.rs` | Key-to-action mapping |
+| `src/editor.rs` | Commit message editor (Vim bindings) |
+| `src/diff.rs` | Cutting hunks/lines out of diffs into patches |
+| `src/watch.rs` | Filesystem watcher for auto-refresh |
+| `src/keybindings.rs` | Command list and key-to-action mapping (chords and their menus come from `COMMANDS`) |
 | `src/backend/mod.rs` | Backend trait |
 | `src/backend/git.rs` | libgit2 implementation |
 | `src/ui/` | ratatui rendering |

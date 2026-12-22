@@ -19,3 +19,8 @@ similar    = { version = "3", features = ["text"] }
 toml       = "1"
 tui-textarea = { package = "tui-textarea-2", version = "0.13", features = ["crossterm"] }
 unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

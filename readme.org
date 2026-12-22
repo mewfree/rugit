@@ -11,7 +11,7 @@ Built in Rust for speed and portability.
 - *Magit-like status buffer* — staged, unstaged, and untracked changes at a glance
 - *Interactive staging* — stage/unstage individual files, hunks, or lines
 - *Inline diffs* — expand any change to see a syntax-highlighted diff
-- *Commit workflow* — compose commit messages in your =EDITOR= with a full diff summary
+- *Commit workflow* — compose commit messages in a built-in editor with Vim bindings
 - *Branch management* — create, rename, delete, and switch branches
 - *Log view* — navigate commit history with search and filtering
 - *Stash support* — stash, pop, apply, and inspect stashes
@@ -27,7 +27,7 @@ Built in Rust for speed and portability.
 Requires [[https://rustup.rs/][Rust]] 1.75 or later.
 
 #+begin_src sh
-git clone https://github.com/yourname/rugit
+git clone https://github.com/mewfree/rugit
 cd rugit
 cargo install --path .
 #+end_src
@@ -151,21 +151,15 @@ its backend accordingly. When running in jj mode:
 rugit reads configuration from =~/.config/rugit/config.toml=:
 
 #+begin_src toml
-# Which backend to prefer when both .git and .jj are present
-# Options: "git" | "jj" | "auto" (default)
-backend = "auto"
+# Which backend to use: "git" or "jj". Leave out to detect it (jj wins when
+# both .git and .jj are present). --backend overrides this.
+backend = "git"
 
-# Open commit messages in this editor (falls back to $EDITOR)
-editor = "nvim"
+# Commits shown in the log buffer (default 50)
+log_limit = 50
 
-# Colour theme: "default" | "catppuccin" | "gruvbox" | "nord" | path to theme file
-theme = "default"
-
-[keybindings]
-# Override individual key bindings
-stage   = "s"
-unstage = "u"
-commit  = "c c"
+# Commits shown under "Recent commits" in the status buffer (default 10)
+recent_limit = 10
 #+end_src
 
 * Architecture
@@ -173,23 +167,25 @@ commit  = "c c"
 #+begin_example
 rugit/
 ├── src/
-│   ├── main.rs          # Entry point, CLI argument parsing
-│   ├── app.rs           # Top-level application state and event loop
+│   ├── main.rs          # Entry point, event loop, key and action handlers
+│   ├── app.rs           # Application state
+│   ├── editor.rs        # Commit message editor (Vim bindings)
+│   ├── keybindings.rs   # Command list and key dispatch
+│   ├── diff.rs          # Cuts hunks and lines out of diffs into patches
+│   ├── watch.rs         # Filesystem watcher for auto-refresh
+│   ├── config.rs        # Configuration loading (toml)
 │   ├── backend/
 │   │   ├── mod.rs       # Backend trait (shared interface for Git and jj)
-│   │   ├── git.rs       # Git backend (libgit2 via git2 crate)
+│   │   ├── git.rs       # Git backend (libgit2 via git2 crate, git subprocess)
 │   │   └── jj.rs        # Jujutsu backend (spawns jj subprocess)
-│   ├── ui/
-│   │   ├── mod.rs       # TUI root; Ratatui layout
-│   │   ├── status.rs    # Status buffer widget
-│   │   ├── log.rs       # Log / graph buffer widget
-│   │   ├── diff.rs      # Inline diff renderer
-│   │   ├── commit.rs    # Commit message editor integration
-│   │   └── popup.rs     # Help, branch, stash popups
-│   ├── keybindings.rs   # Key binding registry and dispatch
-│   └── config.rs        # Configuration loading (toml)
+│   └── ui/
+│       ├── mod.rs       # Layout, header and footer
+│       ├── status.rs    # Status buffer
+│       ├── log.rs       # Log buffer
+│       ├── editor.rs    # Commit message editor
+│       └── popup.rs     # Help, menus, pickers, commit preview
 ├── Cargo.toml
-└── README.org
+└── readme.org
 #+end_example
 
 Key dependencies:
@@ -201,7 +197,6 @@ Key dependencies:
 | [[https://crates.io/crates/git2][git2]]      | Libgit2 bindings for Git operations    |
 | [[https://crates.io/crates/serde][serde]]     | Config serialisation / deserialisation |
 | [[https://crates.io/crates/toml][toml]]      | Configuration file parsing             |
-| [[https://crates.io/crates/syntect][syntect]]   | Syntax highlighting in diffs           |
 | [[https://crates.io/crates/similar][similar]]   | Diff generation (Myers / patience)     |
 | [[https://crates.io/crates/clap][clap]]      | CLI argument parsing                   |
 
