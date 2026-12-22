@@ -166,17 +166,15 @@ pub fn render_help(f: &mut Frame, area: Rect, scroll: &Scroll) {
 
     // Borders take two rows; the hint and a spacer take two more.
     let viewport = popup_area.height.saturating_sub(4) as usize;
-    let max_scroll = scroll.fit(help_lines.len(), viewport);
+    let window = scroll.window(help_lines.len(), viewport);
+    let overflows = window.len() < help_lines.len();
 
     let block = popup_block(" Help ", Color::Yellow);
     let inner = block.inner(popup_area);
     f.render_widget(block, popup_area);
     let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
-    f.render_widget(
-        Paragraph::new(help_lines).scroll((scroll.offset.min(max_scroll), 0)),
-        body,
-    );
-    let more = if max_scroll > 0 { "j/k: scroll   " } else { "" };
+    f.render_widget(Paragraph::new(help_lines[window].to_vec()), body);
+    let more = if overflows { "j/k: scroll   " } else { "" };
     f.render_widget(
         Paragraph::new(vec![Line::from(""), hint(&format!("  {more}q / Esc: close"))]),
         footer,
@@ -187,32 +185,36 @@ pub fn render_commit_preview(f: &mut Frame, area: Rect, preview: &CommitPreview)
     let popup_area = centered_rect(90, 85, area);
     f.render_widget(Clear, popup_area);
 
-    let mut lines: Vec<Line> = preview.content.lines().map(|l| {
-        let style = if l.starts_with('+') && !l.starts_with("+++") {
-            Style::new().fg(Color::Green)
-        } else if l.starts_with('-') && !l.starts_with("---") {
-            Style::new().fg(Color::Red)
-        } else if l.starts_with("@@") {
-            Style::new().fg(Color::Cyan)
-        } else if l.starts_with("commit ") || l.starts_with("Author:") || l.starts_with("Date:") {
-            Style::new().fg(Color::Yellow)
-        } else {
-            Style::new()
-        };
-        Line::from(Span::styled(l, style))
-    }).collect();
-
-    lines.push(Line::from(""));
-    lines.push(hint("  q / Esc to close"));
-
+    // Style only the lines on screen: a commit can be far longer than that.
+    // Two more rows hold a blank line and the hint, after the last line.
+    let total = preview.lines.len() + 2;
     let viewport = popup_area.height.saturating_sub(2) as usize;
-    let max_scroll = preview.scroll.fit(lines.len(), viewport);
+    let lines: Vec<Line> = preview
+        .scroll
+        .window(total, viewport)
+        .map(|i| match preview.lines.get(i) {
+            Some(line) => Line::styled(line.as_str(), preview_style(line)),
+            None if i + 1 == total => hint("  q / Esc to close"),
+            None => Line::from(""),
+        })
+        .collect();
 
-    let paragraph = Paragraph::new(lines)
-        .block(popup_block(format!(" {} ", preview.title), Color::Yellow))
-        .scroll((preview.scroll.offset.min(max_scroll), 0));
+    let block = popup_block(format!(" {} ", preview.title), Color::Yellow);
+    f.render_widget(Paragraph::new(lines).block(block), popup_area);
+}
 
-    f.render_widget(paragraph, popup_area);
+fn preview_style(line: &str) -> Style {
+    if line.starts_with('+') && !line.starts_with("+++") {
+        Style::new().fg(Color::Green)
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        Style::new().fg(Color::Red)
+    } else if line.starts_with("@@") {
+        Style::new().fg(Color::Cyan)
+    } else if line.starts_with("commit ") || line.starts_with("Author:") || line.starts_with("Date:") {
+        Style::new().fg(Color::Yellow)
+    } else {
+        Style::new()
+    }
 }
 
 pub fn render_commit_picker(f: &mut Frame, area: Rect, state: &CommitPickerState) {
@@ -341,4 +343,40 @@ pub fn render_log_search(f: &mut Frame, area: Rect, input: &str) {
 /// Returns a centered rect with the given percentage width/height.
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     area.centered(Constraint::Percentage(percent_x), Constraint::Percentage(percent_y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn screen(draw: impl FnOnce(&mut Frame)) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(draw).unwrap();
+        terminal.backend().to_string()
+    }
+
+    #[test]
+    fn commit_preview_scrolls_to_its_last_line_and_hint() {
+        let content: String = (0..70_000).map(|i| format!("line {i}\n")).collect();
+        let mut preview = CommitPreview::new("title".to_string(), &content);
+        let top = screen(|f| render_commit_preview(f, f.area(), &preview));
+        assert!(top.contains("line 0 ") && !top.contains("to close"), "{top}");
+
+        preview.scroll.by(isize::MAX);
+        let end = screen(|f| render_commit_preview(f, f.area(), &preview));
+        assert!(end.contains("line 69999 ") && end.contains("to close"), "{end}");
+    }
+
+    #[test]
+    fn chord_menus_list_all_their_commands() {
+        for prefix in ['c', 'r', 'p', 'z', 'b'] {
+            let menu = screen(|f| render_chord_menu(f, f.area(), prefix));
+            assert!(chord_commands(prefix).count() > 0);
+            for (key, command) in chord_commands(prefix) {
+                assert!(menu.contains(&format!("{key}  {}", command.name)), "{menu}");
+            }
+            assert!(menu.contains("cancel"), "{menu}");
+        }
+    }
 }
