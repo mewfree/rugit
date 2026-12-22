@@ -452,7 +452,7 @@ fn handle_help_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('d') => app.help_scroll.by(10),
         KeyCode::Char('u') => app.help_scroll.by(-10),
         KeyCode::Char('g') => app.help_scroll.reset(),
-        KeyCode::Char('G') => app.help_scroll.by(i16::MAX),
+        KeyCode::Char('G') => app.help_scroll.by(isize::MAX),
         _ => {}
     }
 }
@@ -630,7 +630,7 @@ fn open_commit_preview(app: &mut App) {
     let Some(info) = app.selected_commit() else { return };
     let title = format!("{} {}", info.short_hash, info.summary);
     match app.backend.show_commit(&info.short_hash) {
-        Ok(content) => app.commit_preview = Some(CommitPreview::new(title, content)),
+        Ok(content) => app.commit_preview = Some(CommitPreview::new(title, &content)),
         Err(e) => show_error(app, "Error", &e),
     }
 }

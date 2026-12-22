@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, Range};
 use std::path::Path;
@@ -131,42 +132,42 @@ impl RemoteJob {
 
 /// Scroll offset for a popup that may be taller than its viewport.
 pub struct Scroll {
-    pub offset: u16,
+    offset: usize,
     /// Furthest useful offset; updated by the renderer once it knows the viewport height.
-    pub max: std::cell::Cell<u16>,
+    max: Cell<usize>,
 }
 
 impl Scroll {
     pub fn new() -> Self {
-        Self { offset: 0, max: std::cell::Cell::new(u16::MAX) }
+        Self { offset: 0, max: Cell::new(usize::MAX) }
     }
 
-    pub fn by(&mut self, lines: i16) {
-        self.offset = self.offset.saturating_add_signed(lines).min(self.max.get());
+    pub fn by(&mut self, lines: isize) {
+        self.offset = self.offset.min(self.max.get()).saturating_add_signed(lines).min(self.max.get());
     }
 
     pub fn reset(&mut self) {
         self.offset = 0;
     }
 
-    /// Record the furthest useful offset for `total` lines in a `viewport`-tall
-    /// window. Returns it, so the caller can clamp the offset it draws at.
-    pub fn fit(&self, total: usize, viewport: usize) -> u16 {
-        let max = total.saturating_sub(viewport).min(u16::MAX as usize) as u16;
+    /// The `total` lines that show in a `viewport`-tall window.
+    pub fn window(&self, total: usize, viewport: usize) -> Range<usize> {
+        let max = total.saturating_sub(viewport);
         self.max.set(max);
-        max
+        let start = self.offset.min(max);
+        start..(start + viewport).min(total)
     }
 }
 
 pub struct CommitPreview {
     pub title: String,
-    pub content: String,
+    pub lines: Vec<String>,
     pub scroll: Scroll,
 }
 
 impl CommitPreview {
-    pub fn new(title: String, content: String) -> Self {
-        Self { title, content, scroll: Scroll::new() }
+    pub fn new(title: String, content: &str) -> Self {
+        Self { title, lines: content.lines().map(String::from).collect(), scroll: Scroll::new() }
     }
 }
 
@@ -545,14 +546,15 @@ impl App {
 
     /// Whether `key` changed outside rugit recently enough to still flag.
     pub fn is_highlighted(&self, section: Section, path: &str) -> bool {
-        self.highlights
+        // Checked for every visible row; the key is only worth building if any is lit.
+        !self.highlights.is_empty() && self.highlights
             .get(&file_key(section, path))
             .is_some_and(|until| Instant::now() < *until)
     }
 
     /// Whether a diff line was added or removed outside rugit moments ago.
     pub fn is_line_highlighted(&self, section: Section, path: &str, hunk_index: usize, line_in_hunk: usize) -> bool {
-        self.line_highlights
+        !self.line_highlights.is_empty() && self.line_highlights
             .get(&file_key(section, path))
             .is_some_and(|(until, lines)| Instant::now() < *until && lines.contains(&(hunk_index, line_in_hunk)))
     }
