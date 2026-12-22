@@ -66,7 +66,9 @@ item; =Enter= in the log previewed the wrong commit; the commit menu listed dead
 keys; a refused =pre-rebase= hook lost uncommitted work on older gits.
 Refactors: one =reload= for manual and auto refresh, chord menus and lookup driven
 by =COMMANDS=, default bodies for optional =Backend= operations, commit editor in
-=src/editor.rs=. Performance: commit preview only styles visible lines.
+=src/editor.rs=. Performance: the commit list is read lazily instead of walking the
+whole history on every refresh (and same-second commits are now in order); commit
+preview only styles visible lines.
 
 ** DONE SHA-256 git repository support
 Enable =git2='s =unstable-sha256= feature so libgit2 builds with =GIT_EXPERIMENTAL_SHA256= and supports repositories initialized with =--object-format=sha256= alongside SHA-1 repos, with tests covering status, diff, staging, history rewrites, stashes, branches, upstream/unpushed, packed repos, and the watcher.

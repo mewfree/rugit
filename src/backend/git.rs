@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use anyhow::{bail, Context, Result};
-use git2::{Commit, DiffFormat, DiffOptions, IndexAddOption, Oid, Repository, ResetType, Sort, Status, StatusOptions};
+use git2::{Commit, DiffFormat, DiffOptions, IndexAddOption, Oid, Repository, ResetType, Status, StatusOptions};
 
 use super::{Backend, BranchInfo, CommitInfo, FileEntry, FileKind, RepoStatus, StashInfo};
 
@@ -213,7 +213,6 @@ impl GitBackend {
         let mut walk = self.repo.revwalk()?;
         walk.push_head()?;
         walk.hide(upstream)?;
-        walk.set_sorting(Sort::TIME)?;
 
         let mut commits = Vec::new();
         let mut total = 0;
@@ -465,7 +464,9 @@ impl Backend for GitBackend {
     fn log(&self, limit: usize) -> Result<Vec<CommitInfo>> {
         let mut walk = self.repo.revwalk()?;
         walk.push_head().ok(); // ok if no commits yet
-        walk.set_sorting(Sort::TIME)?;
+        // Leave the sorting unset: it already is git's own newest-first order, read
+        // lazily. Asking for `Sort::TIME` loads the whole history up front, and
+        // can list a parent above its child when both have the same timestamp.
         walk.take(limit)
             .map(|oid| Ok(commit_info(&self.repo.find_commit(oid?)?)))
             .collect()
@@ -887,6 +888,33 @@ pub(crate) mod tests {
         assert!(err.contains("uncommitted"), "{err}");
         assert_eq!(repo.head(), head);
         assert_eq!(repo.stdout(&["status", "--porcelain"]).trim_end(), "M  f");
+    }
+
+    /// A rebase gives the commits it replays the same timestamp.
+    #[test]
+    fn log_lists_commits_of_the_same_second_in_order() {
+        let repo = TestRepo::new();
+        let subjects: Vec<String> = (0..8).map(|i| format!("commit {i}")).collect();
+        for subject in &subjects {
+            fs::write(repo.path.join("f"), subject).unwrap();
+            repo.git(&["add", "f"]);
+            let out = Command::new("git")
+                .args(["commit", "-qm", subject])
+                .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+                .current_dir(&repo.path)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        let log = repo.backend().log(10).unwrap();
+        assert!(log.iter().map(|c| &c.summary).eq(subjects.iter().rev()), "{log:?}");
+
+        // The unpushed list walks separately.
+        let root = repo.stdout(&["rev-list", "--max-parents=0", "HEAD"]);
+        let root = git2::Oid::from_str_ext(root.trim(), git2::ObjectFormat::Sha1).unwrap();
+        let (unpushed, total) = repo.backend().unpushed_since(root).unwrap();
+        assert_eq!(total, 7);
+        assert!(unpushed.iter().map(|c| &c.summary).eq(subjects[1..].iter().rev()), "{unpushed:?}");
     }
 
     #[test]
