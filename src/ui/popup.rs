@@ -5,7 +5,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
 };
-use crate::keybindings::COMMANDS;
+use crate::keybindings::{chord_commands, COMMANDS};
 use crate::app::{PaletteState, Scroll, BranchNameInputState, BranchNameMode, BranchPickerMode, BranchPickerState, CommitPickerState, CommitPreview, FixupMode, StashListState};
 
 /// Bordered block with a centered title.
@@ -23,21 +23,36 @@ fn hint(text: &str) -> Line<'static> {
 
 /// Clear a centered area of `percent_x` × `percent_y` and draw `lines` in it.
 fn render_popup(f: &mut Frame, area: Rect, (percent_x, percent_y): (u16, u16), block: Block, lines: Vec<Line>) {
-    let popup_area = centered_rect(percent_x, percent_y, area);
+    draw_popup(f, centered_rect(percent_x, percent_y, area), block, lines);
+}
+
+fn draw_popup(f: &mut Frame, popup_area: Rect, block: Block, lines: Vec<Line>) {
     f.render_widget(Clear, popup_area);
     f.render_widget(Paragraph::new(lines).block(block), popup_area);
 }
 
-/// A chord submenu: one line per (key, label).
-fn render_menu(f: &mut Frame, area: Rect, percent_y: u16, title: &str, color: Color, entries: &[(&str, &str)]) {
+/// The submenu shown after the first key of a chord, listing its commands.
+pub fn render_chord_menu(f: &mut Frame, area: Rect, prefix: char) {
+    let (title, color) = match prefix {
+        'c' => (" Commit ", Color::Green),
+        'r' => (" Rebase ", Color::Red),
+        'p' => (" Push ", Color::Cyan),
+        'z' => (" Stash ", Color::Magenta),
+        'b' => (" Branch ", Color::LightGreen),
+        _ => return,
+    };
     let key_style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
     let mut lines = vec![Line::from("")];
-    lines.extend(entries.iter().map(|&(key, label)| {
-        Line::from(vec![Span::styled(format!("  {key}  "), key_style), Span::raw(label)])
+    lines.extend(chord_commands(prefix).map(|(key, command)| {
+        Line::from(vec![Span::styled(format!("  {key}  "), key_style), Span::raw(command.name)])
     }));
     lines.push(Line::from(""));
     lines.push(hint("  Esc / any other key: cancel"));
-    render_popup(f, area, (50, percent_y), popup_block(format!(" {title} "), color), lines);
+
+    // As tall as its content, plus the borders.
+    let height = lines.len() as u16 + 2;
+    let popup_area = centered_rect(50, 100, area).centered_vertically(Constraint::Length(height));
+    draw_popup(f, popup_area, popup_block(title, color), lines);
 }
 
 /// Rows for a scrolling list popup of `size`: the window of `items` around
@@ -230,39 +245,6 @@ pub fn render_commit_picker(f: &mut Frame, area: Rect, state: &CommitPickerState
     render_popup(f, area, size, popup_block(title, Color::Yellow), lines);
 }
 
-pub fn render_commit_popup(f: &mut Frame, area: Rect) {
-    render_menu(f, area, 50, "Commit", Color::Green, &[
-        ("c", "Commit"),
-        ("a", "Amend"),
-        ("F", "Instant fixup"),
-        ("s", "Instant squash"),
-        ("w", "Reword message"),
-    ]);
-}
-
-pub fn render_rebase_popup(f: &mut Frame, area: Rect) {
-    render_menu(f, area, 30, "Rebase", Color::Red, &[
-        ("k", "Remove a commit"),
-    ]);
-}
-
-pub fn render_push_popup(f: &mut Frame, area: Rect) {
-    render_menu(f, area, 30, "Push", Color::Cyan, &[
-        ("p", "Push"),
-        ("f", "Force push (--force-with-lease)"),
-    ]);
-}
-
-pub fn render_stash_popup(f: &mut Frame, area: Rect) {
-    render_menu(f, area, 40, "Stash", Color::Magenta, &[
-        ("z", "Stash changes"),
-        ("p", "Pop latest stash"),
-        ("a", "Apply latest stash"),
-        ("d", "Drop latest stash"),
-        ("l", "List stashes"),
-    ]);
-}
-
 pub fn render_stash_list(f: &mut Frame, area: Rect, state: &StashListState) {
     let size = (70, 60);
     let lines = list_lines(
@@ -281,15 +263,6 @@ pub fn render_stash_list(f: &mut Frame, area: Rect, state: &StashListState) {
         },
     );
     render_popup(f, area, size, popup_block(" Stashes ", Color::Magenta), lines);
-}
-
-pub fn render_branch_popup(f: &mut Frame, area: Rect) {
-    render_menu(f, area, 35, "Branch", Color::LightGreen, &[
-        ("b", "Checkout branch"),
-        ("c", "Create & checkout new branch"),
-        ("d", "Delete branch"),
-        ("r", "Rename current branch"),
-    ]);
 }
 
 pub fn render_branch_picker(f: &mut Frame, area: Rect, state: &BranchPickerState) {
@@ -367,17 +340,5 @@ pub fn render_log_search(f: &mut Frame, area: Rect, input: &str) {
 
 /// Returns a centered rect with the given percentage width/height.
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vertical = Layout::vertical([
-        Constraint::Percentage((100 - percent_y) / 2),
-        Constraint::Percentage(percent_y),
-        Constraint::Percentage((100 - percent_y) / 2),
-    ])
-    .split(area);
-
-    Layout::horizontal([
-        Constraint::Percentage((100 - percent_x) / 2),
-        Constraint::Percentage(percent_x),
-        Constraint::Percentage((100 - percent_x) / 2),
-    ])
-    .split(vertical[1])[1]
+    area.centered(Constraint::Percentage(percent_x), Constraint::Percentage(percent_y))
 }

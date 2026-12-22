@@ -23,7 +23,7 @@ pub fn render_log(f: &mut Frame, app: &App, area: Rect) {
     };
 
     // Build widgets only for the rows on screen, as the status buffer does.
-    let (offset, end) = visible_window(app.cursor, block.inner(area).height as usize, count);
+    let (offset, end) = visible_window(app.log_cursor, block.inner(area).height as usize, count);
     let items: Vec<ListItem> = app
         .log_visible()
         .skip(offset)
@@ -46,7 +46,7 @@ pub fn render_log(f: &mut Frame, app: &App, area: Rect) {
 
     let mut state = ListState::default();
     if count > 0 {
-        state.select(Some(app.cursor - offset));
+        state.select(Some(app.log_cursor - offset));
     }
 
     f.render_stateful_widget(list, area, &mut state);

@@ -12,7 +12,6 @@ use ratatui::{
 };
 
 use crate::app::{ActiveBuffer, App};
-use crossterm::event::KeyCode;
 
 /// Background of the header, footer and editor status bars.
 pub const BAR_BG: Color = Color::Rgb(20, 30, 70);
@@ -58,13 +57,8 @@ pub fn render(f: &mut Frame, app: &App) {
     }
 
     // Submenu for the first key of a chord
-    match app.pending_key {
-        Some(KeyCode::Char('c')) => popup::render_commit_popup(f, area),
-        Some(KeyCode::Char('p')) => popup::render_push_popup(f, area),
-        Some(KeyCode::Char('z')) => popup::render_stash_popup(f, area),
-        Some(KeyCode::Char('b')) => popup::render_branch_popup(f, area),
-        Some(KeyCode::Char('r')) => popup::render_rebase_popup(f, area),
-        _ => {}
+    if let Some(prefix) = app.pending_key {
+        popup::render_chord_menu(f, area, prefix);
     }
 
     if let Some(state) = &app.commit_picker {

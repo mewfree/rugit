@@ -7,7 +7,7 @@ use crossterm::{
     cursor::SetCursorStyle,
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{self, disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tui_textarea::{CursorMove, TextArea};
@@ -20,7 +20,7 @@ mod keybindings;
 mod ui;
 mod watch;
 
-use app::{ActiveBuffer, App, RemoteJob, BranchNameInputState, BranchNameMode, BranchPickerMode, BranchPickerState, CommitPickerState, CommitPreview, EditorIntent, EditorMode, EditorState, FixupMode, PatchOp, PaletteState, StashListState, StatusItem};
+use app::{ActiveBuffer, App, RemoteJob, BranchNameInputState, BranchNameMode, BranchPickerMode, BranchPickerState, CommitPickerState, CommitPreview, EditorIntent, EditorMode, EditorState, FixupMode, PatchOp, PaletteState, StashListState};
 use backend::{detect_backend, Backend, BackendKind};
 use config::Config;
 use keybindings::{key_to_action, Action};
@@ -141,7 +141,7 @@ fn run_app(terminal: &mut Term, app: &mut App) -> Result<()> {
             // Ignore release/repeat events reported on some platforms.
             Event::Key(key) if key.kind != KeyEventKind::Press => false,
             Event::Key(key) => {
-                handle_key(terminal, app, key)?;
+                handle_key(app, key);
                 true
             }
             Event::Mouse(mouse) => handle_mouse(app, mouse.kind),
@@ -170,26 +170,15 @@ fn handle_mouse(app: &mut App, kind: MouseEventKind) -> bool {
 }
 
 /// Route a keypress to the open popup, the editor, or the active buffer.
-fn handle_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> Result<()> {
+fn handle_key(app: &mut App, key: KeyEvent) {
     let code = key.code;
     app.error_msg = None;
-    let log_filter_key = app.buffer == ActiveBuffer::Log
-        && (code == KeyCode::Char('/') || (code == KeyCode::Esc && app.log_filter.is_some()));
-
     if app.palette.is_some() {
-        handle_palette_key(terminal, app, key)?;
+        handle_palette_key(app, key);
     } else if app.stash_list.is_some() {
         handle_stash_list_key(app, code);
     } else if app.log_search.is_some() {
         handle_log_search_key(app, code);
-    } else if log_filter_key {
-        if code == KeyCode::Char('/') {
-            app.log_search = Some(String::new());
-            app.set_log_filter(Some(String::new()));
-            app.status_msg = None;
-        } else {
-            app.set_log_filter(None);
-        }
     } else if app.branch_name_input.is_some() {
         handle_branch_name_key(app, code);
     } else if app.branch_picker.is_some() {
@@ -205,13 +194,18 @@ fn handle_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> Result<()> {
     } else if code == KeyCode::Esc && app.visual_anchor.is_some() {
         app.visual_anchor = None;
         app.status_msg = None;
+    } else if app.buffer == ActiveBuffer::Log && app.pending_key.is_none() && code == KeyCode::Char('/') {
+        app.log_search = Some(String::new());
+        app.set_log_filter(Some(String::new()));
+        app.status_msg = None;
+    } else if app.buffer == ActiveBuffer::Log && app.pending_key.is_none() && code == KeyCode::Esc {
+        app.set_log_filter(None);
     } else {
         app.status_msg = None;
         // A chord prefix only applies to the next key.
         let action = key_to_action(key, app.pending_key.take());
-        handle_action(terminal, app, action)?;
+        handle_action(app, action);
     }
-    Ok(())
 }
 
 /// j/k movement in a popup list. Returns whether `code` was a movement key.
@@ -404,8 +398,8 @@ fn handle_preview_key(app: &mut App, code: KeyCode) {
     }
 }
 
-fn handle_palette_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> Result<()> {
-    let Some(palette) = app.palette.as_mut() else { return Ok(()) };
+fn handle_palette_key(app: &mut App, key: KeyEvent) {
+    let Some(palette) = app.palette.as_mut() else { return };
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc => app.palette = None,
@@ -423,20 +417,21 @@ fn handle_palette_key(terminal: &mut Term, app: &mut App, key: KeyEvent) -> Resu
             palette.refilter();
         }
         KeyCode::Enter => {
-            let action = palette.selected().map(|c| c.action.clone());
+            let action = palette.selected().map(|c| c.action);
             app.palette = None;
             if let Some(action) = action {
-                // Item-based actions mean nothing over the log's cursor.
                 if app.buffer == ActiveBuffer::Log && action != Action::SwitchToLog {
                     app.buffer = ActiveBuffer::Status;
-                    app.cursor = 0;
+                    if action.needs_status_item() {
+                        // The status cursor was out of sight: show it, don't act on it.
+                        return;
+                    }
                 }
-                handle_action(terminal, app, action)?;
+                handle_action(app, action);
             }
         }
         _ => {}
     }
-    Ok(())
 }
 
 fn handle_help_key(app: &mut App, key: KeyEvent) {
@@ -454,25 +449,18 @@ fn handle_help_key(app: &mut App, key: KeyEvent) {
     }
 }
 
-fn handle_action(terminal: &mut Term, app: &mut App, action: Action) -> Result<()> {
+fn handle_action(app: &mut App, action: Action) {
+    if app.buffer == ActiveBuffer::Log && action.needs_status_item() {
+        app.status_msg = Some("Not available in the log (q: back to status)".to_string());
+        return;
+    }
     match action {
-        Action::Quit => {
-            if matches!(app.buffer, ActiveBuffer::Help | ActiveBuffer::Log) {
-                app.buffer = ActiveBuffer::Status;
-                app.cursor = 0;
-            } else {
-                app.should_quit = true;
-            }
-        }
-        Action::HideHelp => {
-            if app.buffer == ActiveBuffer::Help {
-                app.buffer = ActiveBuffer::Status;
-            }
-        }
+        Action::Quit if app.buffer == ActiveBuffer::Log => app.buffer = ActiveBuffer::Status,
+        Action::Quit => app.should_quit = true,
         Action::MoveDown => app.move_down(),
         Action::MoveUp => app.move_up(),
-        Action::PageDown => app.move_page_down(half_page(terminal)?),
-        Action::PageUp => app.move_page_up(half_page(terminal)?),
+        Action::PageDown => app.move_page_down(half_page()),
+        Action::PageUp => app.move_page_up(half_page()),
         Action::StageFile => apply_op(app, PatchOp::Stage, App::stage_at_cursor),
         Action::UnstageFile => apply_op(app, PatchOp::Unstage, App::unstage_at_cursor),
         Action::DiscardFile => apply_op(app, PatchOp::Discard, App::discard_at_cursor),
@@ -488,12 +476,14 @@ fn handle_action(terminal: &mut Term, app: &mut App, action: Action) -> Result<(
         Action::SwitchToLog => match app.load_log() {
             Ok(()) => {
                 app.buffer = ActiveBuffer::Log;
+                app.visual_anchor = None;
                 app.set_log_filter(None);
             }
             Err(e) => show_error(app, "Error loading log", &e),
         },
         Action::Refresh => {
-            if let Err(e) = app.refresh() {
+            let log = if app.buffer == ActiveBuffer::Log { app.load_log() } else { Ok(()) };
+            if let Err(e) = log.and_then(|()| app.refresh()) {
                 show_error(app, "Error refreshing", &e);
             }
         }
@@ -503,22 +493,22 @@ fn handle_action(terminal: &mut Term, app: &mut App, action: Action) -> Result<(
             app.buffer = ActiveBuffer::Help;
         }
         Action::Enter => open_commit_preview(app),
-        Action::CommitBegin => begin_chord(app, 'c', "c-"),
+        Action::CommitBegin => begin_chord(app, 'c'),
         Action::CommitConfirm => open_commit_editor(app, EditorIntent::Commit),
         Action::CommitAmendConfirm => open_commit_editor(app, EditorIntent::Amend),
         Action::FixupPick => open_commit_picker(app, FixupMode::Fixup),
         Action::SquashPick => open_commit_picker(app, FixupMode::Squash),
         Action::RewordPick => open_commit_picker(app, FixupMode::Reword),
-        Action::RebaseBegin => begin_chord(app, 'r', "r-"),
+        Action::RebaseBegin => begin_chord(app, 'r'),
         Action::DropPick => open_commit_picker(app, FixupMode::Drop),
-        Action::PushBegin => begin_chord(app, 'p', "P-"),
+        Action::PushBegin => begin_chord(app, 'p'),
         Action::Push => start_remote(app, "Pushing…", "Pushed.", "Push failed", |b| b.push()),
         Action::PushForce => start_remote(app, "Force-pushing…", "Force-pushed.", "Force-push failed", |b| b.push_force_lease()),
         Action::Pull => start_remote(app, "Pulling…", "Pulled.", "Pull failed", |b| b.pull()),
         Action::VisualMode => {
             app.visual_anchor = Some(app.cursor);
         }
-        Action::StashBegin => begin_chord(app, 'z', "z-"),
+        Action::StashBegin => begin_chord(app, 'z'),
         Action::StashSave => {
             let result = app.backend.stash();
             finish(app, result, "Stashed changes", "Stash failed");
@@ -540,7 +530,7 @@ fn handle_action(terminal: &mut Term, app: &mut App, action: Action) -> Result<(
             Ok(stashes) => app.stash_list = Some(StashListState { stashes, cursor: 0 }),
             Err(e) => show_error(app, "Error", &e),
         },
-        Action::BranchBegin => begin_chord(app, 'b', "b-"),
+        Action::BranchBegin => begin_chord(app, 'b'),
         Action::BranchCheckout => open_branch_picker(app, BranchPickerMode::Checkout),
         Action::BranchDelete => open_branch_picker(app, BranchPickerMode::Delete),
         Action::BranchCreate => {
@@ -560,11 +550,11 @@ fn handle_action(terminal: &mut Term, app: &mut App, action: Action) -> Result<(
         }
         Action::None => {}
     }
-    Ok(())
 }
 
-fn half_page(terminal: &Term) -> Result<usize> {
-    Ok((terminal.size()?.height as usize / 2).max(1))
+fn half_page() -> usize {
+    let height = terminal::size().map_or(24, |(_, rows)| rows as usize);
+    (height / 2).max(1)
 }
 
 /// Stage/unstage/discard: the visual selection if active, else the item under the cursor.
@@ -577,9 +567,9 @@ fn apply_op(app: &mut App, op: PatchOp, at_cursor: fn(&mut App) -> Result<()>) {
     report(app, result);
 }
 
-fn begin_chord(app: &mut App, key: char, label: &str) {
-    app.pending_key = Some(KeyCode::Char(key));
-    app.status_msg = Some(label.to_string());
+fn begin_chord(app: &mut App, key: char) {
+    app.pending_key = Some(key);
+    app.status_msg = Some(format!("{key}-"));
 }
 
 /// Run push/pull on a worker thread so the UI (and auto-refresh) stays live.
@@ -629,7 +619,7 @@ fn poll_remote_job(app: &mut App) -> bool {
 }
 
 fn open_commit_preview(app: &mut App) {
-    let Some(StatusItem::RecentCommit { info }) = app.items.get(app.cursor) else { return };
+    let Some(info) = app.selected_commit() else { return };
     let title = format!("{} {}", info.short_hash, info.summary);
     match app.backend.show_commit(&info.short_hash) {
         Ok(content) => app.commit_preview = Some(CommitPreview::new(title, content)),
@@ -1035,4 +1025,78 @@ fn save_editor(app: &mut App) {
         EditorIntent::Reword { hash } => format!("Reworded {hash}"),
     };
     finish(app, result, done, "Error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::StatusItem;
+    use crate::backend::git::tests::TestRepo;
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            handle_key(app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+    }
+
+    fn press_code(app: &mut App, code: KeyCode) {
+        handle_key(app, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// Two commits and an untracked file, with the cursor on that file.
+    fn app_on_untracked_file() -> (TestRepo, App) {
+        let repo = TestRepo::new();
+        repo.commit("a", "a\n", "first");
+        repo.commit("b", "b\n", "second");
+        std::fs::write(repo.path.join("precious"), "x").unwrap();
+        let mut app = App::new(Box::new(repo.backend()), Config::default()).unwrap();
+        app.cursor = app.items.iter().position(|i| matches!(i, StatusItem::File { .. })).unwrap();
+        (repo, app)
+    }
+
+    #[test]
+    fn log_keys_do_not_touch_status_items() {
+        let (repo, mut app) = app_on_untracked_file();
+        let on_file = app.cursor;
+        // Two rows down in the log used to be the file's row in the status buffer.
+        for keys in ["lx", "jx", "jx"] {
+            press(&mut app, keys);
+            assert!(repo.path.join("precious").exists(), "after {keys}");
+        }
+        press(&mut app, "q");
+        assert!(app.buffer == ActiveBuffer::Status && !app.should_quit);
+        assert_eq!(app.cursor, on_file, "the log leaves the status cursor alone");
+    }
+
+    #[test]
+    fn enter_in_the_log_previews_the_selected_commit() {
+        let (_repo, mut app) = app_on_untracked_file();
+        press(&mut app, "l/first");
+        press_code(&mut app, KeyCode::Enter);
+        press_code(&mut app, KeyCode::Enter);
+        assert!(app.commit_preview.as_ref().is_some_and(|p| p.title.ends_with("first")));
+
+        // Esc closes the preview before it clears the filter.
+        press_code(&mut app, KeyCode::Esc);
+        assert!(app.commit_preview.is_none() && app.log_filter.is_some());
+        press_code(&mut app, KeyCode::Esc);
+        assert!(app.log_filter.is_none());
+    }
+
+    #[test]
+    fn refreshing_the_log_picks_up_new_commits_and_keeps_the_cursor() {
+        let (repo, mut app) = app_on_untracked_file();
+        press(&mut app, "lj");
+        repo.commit("c", "c\n", "third");
+        press(&mut app, "g");
+        assert_eq!((app.log_visible_len(), app.log_cursor), (3, 1));
+    }
+
+    #[test]
+    fn branch_name_typed_from_the_log_can_contain_a_slash() {
+        let (_repo, mut app) = app_on_untracked_file();
+        press(&mut app, "lbcfeat/x");
+        press_code(&mut app, KeyCode::Enter);
+        assert_eq!(app.status.head.as_deref(), Some("feat/x"));
+    }
 }

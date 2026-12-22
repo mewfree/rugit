@@ -112,8 +112,6 @@ fn status_item_to_list_item(item: &StatusItem, in_visual: bool, changed: bool) -
                 Style::new().fg(Color::Green)
             } else if line.starts_with('-') {
                 Style::new().fg(Color::Red)
-            } else if line.starts_with('@') {
-                Style::new().fg(Color::Cyan)
             } else {
                 Style::new().fg(COL_DIM)
             };
