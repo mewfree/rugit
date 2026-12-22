@@ -5,7 +5,6 @@ use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime};
 use anyhow::Result;
-use crossterm::event::KeyCode;
 use tui_textarea::TextArea;
 
 use crate::backend::{Backend, BranchInfo, CommitInfo, FileEntry, FileKind, RepoStatus, StashInfo};
@@ -275,6 +274,9 @@ pub type FileKey = (Section, String);
 /// worktree file's mtime and size, so an edit to an already-modified file shows.
 type Fingerprint = (FileKind, Option<(SystemTime, u64)>);
 
+type Fingerprints = HashMap<FileKey, Fingerprint>;
+type Diffs = HashMap<FileKey, Rc<str>>;
+
 /// How long a file touched outside rugit stays highlighted.
 const HIGHLIGHT_FOR: Duration = Duration::from_millis(1500);
 
@@ -412,17 +414,21 @@ pub struct App {
     pub buffer: ActiveBuffer,
     pub status: RepoStatus,
     pub log: Vec<CommitInfo>,
+    /// Selected row of the status buffer, as an index into `items`.
     pub cursor: usize,
+    /// Selected row of the log buffer, among the commits matching the filter.
+    pub log_cursor: usize,
     pub expanded: HashSet<FileKey>,
-    pub diff_cache: HashMap<FileKey, Rc<str>>,
+    pub diff_cache: Diffs,
     /// State of each listed file as of the last refresh.
-    fingerprints: HashMap<FileKey, Fingerprint>,
+    fingerprints: Fingerprints,
     /// Files that changed on disk behind rugit's back, until the instant given.
     highlights: HashMap<FileKey, Instant>,
     /// Diff lines that changed outside rugit, as (hunk index, line in hunk),
     /// per expanded file, until the instant given.
     line_highlights: HashMap<FileKey, (Instant, HashSet<(usize, usize)>)>,
-    pub pending_key: Option<KeyCode>,
+    /// First key of a chord, waiting for the second.
+    pub pending_key: Option<char>,
     pub status_msg: Option<String>,
     /// Last failure, shown in red until the next keypress.
     pub error_msg: Option<String>,
@@ -462,6 +468,7 @@ impl App {
             status: RepoStatus::default(),
             log: Vec::new(),
             cursor: 0,
+            log_cursor: 0,
             expanded: HashSet::new(),
             diff_cache: HashMap::new(),
             fingerprints: HashMap::new(),
@@ -578,7 +585,7 @@ impl App {
     }
 
     /// `refresh`, returning the diffs and fingerprints it replaced.
-    fn reload(&mut self) -> Result<(HashMap<FileKey, Rc<str>>, HashMap<FileKey, Fingerprint>)> {
+    fn reload(&mut self) -> Result<(Diffs, Fingerprints)> {
         self.status = self.backend.status()?;
         self.recent_commits = self.backend.log(self.config.recent_limit).unwrap_or_default();
         self.stashes = self.backend.stash_list().unwrap_or_default();
@@ -603,7 +610,7 @@ impl App {
         Ok((old_diffs, old_fingerprints))
     }
 
-    fn fingerprint_entries(&self) -> HashMap<FileKey, Fingerprint> {
+    fn fingerprint_entries(&self) -> Fingerprints {
         let root = self.backend.repo_root();
         [Section::Untracked, Section::Unstaged, Section::Staged]
             .into_iter()
@@ -729,7 +736,7 @@ impl App {
                     self.cursor = next;
                 }
             }
-            ActiveBuffer::Log if self.cursor + 1 < self.log_visible_len() => self.cursor += 1,
+            ActiveBuffer::Log if self.log_cursor + 1 < self.log_visible_len() => self.log_cursor += 1,
             _ => {}
         }
     }
@@ -739,7 +746,7 @@ impl App {
             ActiveBuffer::Status if self.cursor > 0 => {
                 self.cursor = self.selectable_at_or_before(self.cursor - 1);
             }
-            ActiveBuffer::Log => self.cursor = self.cursor.saturating_sub(1),
+            ActiveBuffer::Log => self.log_cursor = self.log_cursor.saturating_sub(1),
             _ => {}
         }
     }
@@ -757,10 +764,7 @@ impl App {
                     .unwrap_or(self.cursor);
             }
             ActiveBuffer::Log => {
-                let len = self.log_visible_len();
-                if len > 0 {
-                    self.cursor = (self.cursor + amount).min(len - 1);
-                }
+                self.log_cursor = (self.log_cursor + amount).min(self.log_visible_len().saturating_sub(1));
             }
             _ => {}
         }
@@ -771,7 +775,7 @@ impl App {
             ActiveBuffer::Status if !self.items.is_empty() => {
                 self.cursor = self.selectable_at_or_before(self.cursor.saturating_sub(amount));
             }
-            ActiveBuffer::Log => self.cursor = self.cursor.saturating_sub(amount),
+            ActiveBuffer::Log => self.log_cursor = self.log_cursor.saturating_sub(amount),
             _ => {}
         }
     }
@@ -1038,9 +1042,11 @@ impl App {
         self.rebuild_items();
     }
 
+    /// (Re-)read the log, keeping the filter and, where possible, the cursor.
     pub fn load_log(&mut self) -> Result<()> {
         self.log = self.backend.log(self.config.log_limit)?;
         self.rebuild_log_filter();
+        self.log_cursor = self.log_cursor.min(self.log_visible_len().saturating_sub(1));
         Ok(())
     }
 
@@ -1049,7 +1055,7 @@ impl App {
     pub fn set_log_filter(&mut self, filter: Option<String>) {
         self.log_filter = filter;
         self.rebuild_log_filter();
-        self.cursor = 0;
+        self.log_cursor = 0;
     }
 
     /// Match on hash/author/summary, case-insensitive.
@@ -1075,6 +1081,17 @@ impl App {
     /// Number of commits currently visible in the log buffer.
     pub fn log_visible_len(&self) -> usize {
         self.log_filtered.len()
+    }
+
+    /// The commit under the cursor, in the log or in a commit list of the status buffer.
+    pub fn selected_commit(&self) -> Option<&CommitInfo> {
+        if self.buffer == ActiveBuffer::Log {
+            return self.log.get(*self.log_filtered.get(self.log_cursor)?);
+        }
+        match self.items.get(self.cursor)? {
+            StatusItem::RecentCommit { info } => Some(info),
+            _ => None,
+        }
     }
 
     /// The commits currently visible in the log buffer, in display order.
@@ -1406,9 +1423,7 @@ mod tests {
         fs::write(repo.path.join("[id].tsx"), "b\n").unwrap();
         fs::write(repo.path.join("i.tsx"), "keep\n").unwrap();
         let mut app = App::new(Box::new(repo.backend()), Config::default()).unwrap();
-        let at = |app: &App| find(app, |item| matches!(item, StatusItem::File { entry, .. } if entry.path == "[id].tsx"));
-
-        app.cursor = at(&app);
+        app.cursor = find(&app, |item| matches!(item, StatusItem::File { entry, .. } if entry.path == "[id].tsx"));
         app.toggle_expand_at_cursor();
         assert!(!app.items.iter().any(|i| matches!(i, StatusItem::DiffLine { line, .. } if &**line == "+keep")), "diff");
 
@@ -1458,12 +1473,12 @@ mod palette_tests {
     #[test]
     fn substring_beats_scattered_match() {
         let palette = type_query("amend");
-        assert_eq!(palette.selected().map(|c| c.action.clone()), Some(Action::CommitAmendConfirm));
+        assert_eq!(palette.selected().map(|c| c.action), Some(Action::CommitAmendConfirm));
     }
 
     #[test]
     fn matches_by_keys_and_fuzzily() {
-        assert_eq!(type_query("z l").selected().map(|c| c.action.clone()), Some(Action::StashList));
+        assert_eq!(type_query("z l").selected().map(|c| c.action), Some(Action::StashList));
         assert!(type_query("frcpsh").selected().is_some_and(|c| c.action == Action::PushForce));
         assert!(type_query("zzzzqq").selected().is_none());
     }

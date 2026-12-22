@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
     Quit,
     MoveDown,
@@ -13,7 +13,6 @@ pub enum Action {
     SwitchToLog,
     Refresh,
     ShowHelp,
-    HideHelp,
     CommitBegin,  // first 'c' of 'c c'
     CommitConfirm, // second 'c'
     CommitAmendConfirm, // 'a' after 'c'
@@ -23,9 +22,9 @@ pub enum Action {
     RewordPick,   // 'r w' — open commit picker to reword a message
     DropPick,     // 'r k' — open commit picker to remove a commit
     Enter,
-    PushBegin,    // 'P' — opens push submenu
-    Push,         // 'P p'
-    PushForce,    // 'P f'
+    PushBegin,    // 'p' — opens push submenu
+    Push,         // 'p p'
+    PushForce,    // 'p f'
     Pull,
     DiscardFile,
     VisualMode,
@@ -44,6 +43,17 @@ pub enum Action {
     PageDown,        // Ctrl-d
     PageUp,          // Ctrl-u
     None,
+}
+
+impl Action {
+    /// Whether this acts on the status item under the cursor, and so means
+    /// nothing in the log buffer.
+    pub fn needs_status_item(self) -> bool {
+        matches!(
+            self,
+            Action::StageFile | Action::UnstageFile | Action::DiscardFile | Action::ToggleExpand | Action::VisualMode
+        )
+    }
 }
 
 /// An entry in the command palette: a runnable action and its keybinding.
@@ -91,7 +101,18 @@ pub const COMMANDS: &[Command] = &[
     cmd("Quit", "q", Action::Quit),
 ];
 
-pub fn key_to_action(key: KeyEvent, pending: Option<KeyCode>) -> Action {
+/// The commands reached by pressing `prefix` first, with their second key.
+pub fn chord_commands(prefix: char) -> impl Iterator<Item = (char, &'static Command)> {
+    COMMANDS.iter().filter_map(move |command| {
+        let mut keys = command.keys.chars();
+        match (keys.next(), keys.next(), keys.next(), keys.next()) {
+            (Some(first), Some(' '), Some(second), None) if first == prefix => Some((second, command)),
+            _ => None,
+        }
+    })
+}
+
+pub fn key_to_action(key: KeyEvent, pending: Option<char>) -> Action {
     if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('x') {
         return Action::CommandPalette;
     }
@@ -107,28 +128,11 @@ pub fn key_to_action(key: KeyEvent, pending: Option<KeyCode>) -> Action {
     }
 
     // Second key of a chord; anything unrecognised cancels it.
-    if let Some(KeyCode::Char(prefix @ ('c' | 'p' | 'z' | 'b' | 'r'))) = pending {
-        let KeyCode::Char(second) = key.code else { return Action::None };
-        return match (prefix, second) {
-            ('c', 'c') => Action::CommitConfirm,
-            ('c', 'a') => Action::CommitAmendConfirm,
-            ('c', 'F') => Action::FixupPick,
-            ('c', 'S') => Action::SquashPick,
-            ('r', 'w') => Action::RewordPick,
-            ('r', 'k') => Action::DropPick,
-            ('p', 'p') => Action::Push,
-            ('p', 'f') => Action::PushForce,
-            ('z', 'z') => Action::StashSave,
-            ('z', 'p') => Action::StashPop,
-            ('z', 'a') => Action::StashApply,
-            ('z', 'd') => Action::StashDrop,
-            ('z', 'l') => Action::StashList,
-            ('b', 'b') => Action::BranchCheckout,
-            ('b', 'c') => Action::BranchCreate,
-            ('b', 'd') => Action::BranchDelete,
-            ('b', 'r') => Action::BranchRename,
-            _ => Action::None,
-        };
+    if let Some(prefix) = pending {
+        let KeyCode::Char(pressed) = key.code else { return Action::None };
+        return chord_commands(prefix)
+            .find(|&(second, _)| second == pressed)
+            .map_or(Action::None, |(_, command)| command.action);
     }
 
     match key.code {
@@ -145,7 +149,6 @@ pub fn key_to_action(key: KeyEvent, pending: Option<KeyCode>) -> Action {
         KeyCode::Char('g') => Action::Refresh,
         KeyCode::Char(':') => Action::CommandPalette,
         KeyCode::Char('?') => Action::ShowHelp,
-        KeyCode::Esc => Action::HideHelp,
         KeyCode::Enter => Action::Enter,
         KeyCode::Char('c') => Action::CommitBegin,
         KeyCode::Char('p') => Action::PushBegin,
@@ -155,5 +158,33 @@ pub fn key_to_action(key: KeyEvent, pending: Option<KeyCode>) -> Action {
         KeyCode::Char('z') => Action::StashBegin,
         KeyCode::Char('r') => Action::RebaseBegin,
         _ => Action::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(c: char, pending: Option<char>) -> Action {
+        key_to_action(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), pending)
+    }
+
+    /// The palette shows `keys` to the user, so they had better work.
+    #[test]
+    fn listed_keys_run_their_command() {
+        for command in COMMANDS {
+            let action = match command.keys.chars().collect::<Vec<_>>()[..] {
+                [key] => press(key, None),
+                [prefix, ' ', second] => press(second, Some(prefix)),
+                _ => key_to_action(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), None),
+            };
+            assert_eq!(action, command.action, "{}", command.keys);
+        }
+    }
+
+    #[test]
+    fn unknown_second_key_cancels_the_chord() {
+        assert_eq!(press('s', Some('c')), Action::None);
+        assert_eq!(press('q', Some('z')), Action::None);
     }
 }
