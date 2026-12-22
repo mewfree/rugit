@@ -128,10 +128,6 @@ impl Backend for JjBackend {
         bail!("jj hunk staging not yet implemented")
     }
 
-    fn discard_hunk(&self, _path: &str, _hunk_index: usize) -> Result<()> {
-        bail!("jj hunk discard not yet implemented")
-    }
-
     fn discard_patch(&self, _patch: &str) -> Result<()> {
         bail!("jj hunk discard not yet implemented")
     }

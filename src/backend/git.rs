@@ -5,7 +5,6 @@ use anyhow::{bail, Context, Result};
 use git2::{Commit, DiffFormat, DiffOptions, IndexAddOption, Oid, Repository, ResetType, Sort, Status, StatusOptions};
 
 use super::{Backend, BranchInfo, CommitInfo, FileEntry, FileKind, RepoStatus, StashInfo};
-use crate::diff;
 
 pub struct GitBackend {
     repo: Repository,
@@ -105,9 +104,29 @@ impl GitBackend {
             .env("GIT_EDITOR", ":")
             .output()?;
         if let Err(e) = check(out) {
-            // Don't leave the repo mid-rebase (e.g. on a conflict).
-            let _ = self.run_git(&["rebase", "--abort"]);
+            self.abort_rebase()?;
             bail!("autosquash rebase failed (conflict?); aborted. {e}");
+        }
+        Ok(())
+    }
+
+    /// Don't leave the repo mid-rebase (e.g. on a conflict).
+    ///
+    /// Older gits (seen with 2.43) don't re-apply the autostash when the
+    /// `pre-rebase` hook refuses, and `--abort` then deletes the only reference
+    /// to it. Hold on to it so uncommitted work isn't lost.
+    fn abort_rebase(&self) -> Result<()> {
+        let autostash_path = self.repo.path().join("rebase-merge/autostash");
+        let autostash = std::fs::read_to_string(autostash_path).ok();
+        if self.git(&["rebase", "--abort"]).is_ok() {
+            return Ok(()); // git restored the autostash itself
+        }
+        if let Some(stash) = autostash.as_deref().map(str::trim) {
+            if self.git(&["stash", "apply", stash]).is_err() {
+                self.git(&["stash", "store", "-m", "autostash", stash])
+                    .with_context(|| format!("could not restore your uncommitted changes; run `git stash apply {stash}`"))?;
+                bail!("rebase failed; your uncommitted changes were saved in the stash list");
+            }
         }
         Ok(())
     }
@@ -303,7 +322,8 @@ impl Backend for GitBackend {
 
     fn diff_file(&self, path: &str, staged: bool) -> Result<String> {
         let mut diff_opts = DiffOptions::new();
-        diff_opts.pathspec(path);
+        // `path` is a file name, not a glob: `[id].tsx` must not match `i.tsx`.
+        diff_opts.pathspec(path).disable_pathspec_match(true);
 
         let diff = if staged {
             let head_tree = self.head_commit().and_then(|c| c.tree().ok());
@@ -332,7 +352,8 @@ impl Backend for GitBackend {
     fn stage_files(&self, paths: &[String]) -> Result<()> {
         let mut index = self.repo.index()?;
         for path in paths {
-            if self.root.join(path).exists() {
+            // Not `exists`, which follows symlinks and misses dangling ones.
+            if self.root.join(path).symlink_metadata().is_ok() {
                 index.add_path(Path::new(path))?;
             } else {
                 index.remove_path(Path::new(path))?;
@@ -355,7 +376,7 @@ impl Backend for GitBackend {
     }
 
     fn discard_file(&self, path: &str) -> Result<()> {
-        self.git(&["restore", "--", path])
+        self.git(&["--literal-pathspecs", "restore", "--", path])
     }
 
     fn stage_all(&self) -> Result<()> {
@@ -472,20 +493,11 @@ impl Backend for GitBackend {
     }
 
     fn discard_staged_file(&self, path: &str) -> Result<()> {
-        self.git(&["restore", "--staged", "--worktree", "--", path])
+        self.git(&["--literal-pathspecs", "restore", "--staged", "--worktree", "--", path])
     }
 
     fn discard_all_staged(&self) -> Result<()> {
         self.git(&["restore", "--staged", "--worktree", "."])
-    }
-
-    fn discard_hunk(&self, path: &str, hunk_index: usize) -> Result<()> {
-        // Get a fresh diff via subprocess so the patch format exactly matches
-        // what `git apply` expects when operating on the working tree.
-        let out = self.run_git(&["diff", "--", path])?;
-        let patch = diff::hunk_patch(&String::from_utf8_lossy(&out.stdout), hunk_index)
-            .with_context(|| format!("hunk {hunk_index} not found in diff"))?;
-        self.discard_patch(&patch)
     }
 
     fn fixup_commit(&self, hash: &str) -> Result<()> {
@@ -511,8 +523,7 @@ impl Backend for GitBackend {
         let full = commit.id().to_string();
         let parent = format!("{full}^");
         if let Err(e) = self.run_git(&["rebase", "--onto", &parent, &full]) {
-            // Don't leave the repo mid-rebase (e.g. on a conflict).
-            let _ = self.run_git(&["rebase", "--abort"]);
+            self.abort_rebase()?;
             bail!("rebase failed (conflict?); aborted. {e}");
         }
         Ok(())

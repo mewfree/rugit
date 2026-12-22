@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, Range};
 use std::path::Path;
 use std::rc::Rc;
@@ -830,7 +830,7 @@ impl App {
         let Some(diff) = self.diff_cache.get(&file_key(op.source(), file_path)).cloned() else {
             return Ok(());
         };
-        if let Some(patch) = diff::hunk_patch(&diff, hunk_index) {
+        if let Some(patch) = diff::hunk_patch(&diff, hunk_index, op.reverse()) {
             op.apply(self.backend.as_ref(), &patch)?;
             self.refresh_file_diffs(&[file_path], op.destination())?;
             self.status_msg = Some(format!("{} hunk {}", op.verb(), hunk_index + 1));
@@ -841,13 +841,14 @@ impl App {
     /// Apply `op` to the given change lines, one patch per (file, hunk).
     /// Returns how many lines were applied.
     fn apply_lines(&mut self, op: PatchOp, lines: &[LineRef]) -> Result<usize> {
-        let mut groups: HashMap<(Rc<str>, usize), HashSet<usize>> = HashMap::new();
+        let mut groups: BTreeMap<(Rc<str>, usize), HashSet<usize>> = BTreeMap::new();
         for (file, hunk, line) in lines {
             groups.entry((file.clone(), *hunk)).or_default().insert(*line);
         }
 
         let mut applied = 0;
-        for ((file_path, hunk_index), line_indices) in &groups {
+        // Bottom hunk first, so the line numbers of those above still hold.
+        for ((file_path, hunk_index), line_indices) in groups.iter().rev() {
             let Some(diff) = self.diff_cache.get(&file_key(op.source(), file_path)).cloned() else {
                 continue;
             };
@@ -858,8 +859,7 @@ impl App {
         }
 
         let mut files: Vec<&str> = groups.keys().map(|(file, _)| &**file).collect();
-        files.sort_unstable();
-        files.dedup();
+        files.dedup(); // already sorted
         if !files.is_empty() {
             self.refresh_file_diffs(&files, op.destination())?;
         }
@@ -1010,16 +1010,7 @@ impl App {
                     if section == Section::Staged { "staged" } else { "unstaged" }
                 ));
             }
-            StatusItem::HunkHeader { hunk_index, file_path, section: Section::Unstaged, .. } => {
-                self.backend.discard_hunk(&file_path, hunk_index)?;
-                // Re-fetch the diff so remaining hunks stay visible.
-                self.refresh_file_diffs(&[&file_path], Section::Unstaged)?;
-                self.status_msg = Some(format!("Discarded hunk {}", hunk_index + 1));
-            }
-            StatusItem::HunkHeader { hunk_index, file_path, section: Section::Staged, .. } => {
-                self.apply_hunk(PatchOp::DiscardStaged, &file_path, hunk_index)?;
-            }
-            StatusItem::DiffLine { ref line, section, .. } if diff::is_change(line) => {
+            StatusItem::HunkHeader { section, .. } | StatusItem::DiffLine { section, .. } => {
                 let op = if section == Section::Staged { PatchOp::DiscardStaged } else { PatchOp::Discard };
                 self.apply_at_cursor(op, item)?;
             }
@@ -1351,6 +1342,92 @@ mod tests {
         });
         app.unstage_at_cursor().unwrap();
         assert_eq!(repo.stdout(&["show", ":f"]), "a\nb\nc\n");
+    }
+
+    /// Stages the change `line` (a unique diff line) sits in, by its hunk header.
+    fn stage_hunk_containing(app: &mut App, line: &str) {
+        let i = diff_line(app, line);
+        app.cursor = (0..i).rev().find(|&j| matches!(app.items[j], StatusItem::HunkHeader { .. })).unwrap();
+        app.stage_at_cursor().unwrap();
+    }
+
+    /// 60 identical lines, so a patch applies cleanly at any offset, with
+    /// lines added at the top and after line 30.
+    fn app_with_repetitive_file() -> (TestRepo, App) {
+        let repo = TestRepo::new();
+        repo.commit("f", &"x\n".repeat(60), "base");
+        let body = format!("t1\nt2\nt3\n{}mid\n{}", "x\n".repeat(30), "x\n".repeat(30));
+        fs::write(repo.path.join("f"), body).unwrap();
+        let mut app = App::new(Box::new(repo.backend()), Config::default()).unwrap();
+        app.cursor = find(&app, |item| matches!(item, StatusItem::File { .. }));
+        app.toggle_expand_at_cursor();
+        (repo, app)
+    }
+
+    #[test]
+    fn staging_a_later_hunk_puts_it_at_the_right_line() {
+        let expected = format!("{}mid\n{}", "x\n".repeat(30), "x\n".repeat(30));
+
+        let (repo, mut app) = app_with_repetitive_file();
+        stage_hunk_containing(&mut app, "+mid");
+        assert_eq!(repo.stdout(&["show", ":f"]), expected, "whole hunk");
+
+        let (repo, mut app) = app_with_repetitive_file();
+        app.cursor = diff_line(&app, "+mid");
+        app.stage_at_cursor().unwrap();
+        assert_eq!(repo.stdout(&["show", ":f"]), expected, "single line");
+    }
+
+    #[test]
+    fn visual_selection_across_hunks_puts_each_at_the_right_line() {
+        let (repo, mut app) = app_with_repetitive_file();
+        app.visual_anchor = Some(diff_line(&app, "+t1"));
+        app.cursor = diff_line(&app, "+mid");
+        app.apply_visual_selection(PatchOp::Stage).unwrap();
+        assert_eq!(repo.stdout(&["show", ":f"]), fs::read_to_string(repo.path.join("f")).unwrap());
+    }
+
+    #[test]
+    fn stages_a_hunk_of_a_crlf_file() {
+        let repo = TestRepo::new();
+        repo.git(&["config", "core.autocrlf", "false"]);
+        repo.commit("f", "a\r\nb\r\nc\r\n", "base");
+        fs::write(repo.path.join("f"), "a\r\nB\r\nc\r\n").unwrap();
+        let mut app = App::new(Box::new(repo.backend()), Config::default()).unwrap();
+        app.cursor = find(&app, |item| matches!(item, StatusItem::File { .. }));
+        app.toggle_expand_at_cursor();
+        stage_hunk_containing(&mut app, "+B");
+        assert_eq!(repo.stdout(&["show", ":f"]), "a\r\nB\r\nc\r\n");
+    }
+
+    #[test]
+    fn glob_characters_in_a_path_match_only_that_file() {
+        let repo = TestRepo::new();
+        repo.commit("[id].tsx", "a\n", "one");
+        repo.commit("i.tsx", "a\n", "two");
+        fs::write(repo.path.join("[id].tsx"), "b\n").unwrap();
+        fs::write(repo.path.join("i.tsx"), "keep\n").unwrap();
+        let mut app = App::new(Box::new(repo.backend()), Config::default()).unwrap();
+        let at = |app: &App| find(app, |item| matches!(item, StatusItem::File { entry, .. } if entry.path == "[id].tsx"));
+
+        app.cursor = at(&app);
+        app.toggle_expand_at_cursor();
+        assert!(!app.items.iter().any(|i| matches!(i, StatusItem::DiffLine { line, .. } if &**line == "+keep")), "diff");
+
+        app.discard_at_cursor().unwrap();
+        assert_eq!(fs::read_to_string(repo.path.join("i.tsx")).unwrap(), "keep\n", "discard");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stages_a_dangling_symlink() {
+        let repo = TestRepo::new();
+        repo.commit("f", "a\n", "base");
+        std::os::unix::fs::symlink("missing", repo.path.join("link")).unwrap();
+        let mut app = App::new(Box::new(repo.backend()), Config::default()).unwrap();
+        app.cursor = find(&app, |item| matches!(item, StatusItem::File { .. }));
+        app.stage_at_cursor().unwrap();
+        assert_eq!(repo.stdout(&["show", ":link"]), "missing");
     }
 
     #[test]
